@@ -14,17 +14,26 @@ from config import settings
 
 _RETRYABLE_AGY_TERMS = (
     'timeout',
+    'timed out',
+    'deadline',
     'rate limit',
     'quota',
-    '429',
-    '503',
-    '502',
-    '504',
     'unavailable',
+    'temporarily',
     'overloaded',
+    'internal',
+    'resource_exhausted',
     'connection',
+    'reset',
+    'eof',
 )
-_HTTP_STATUS_RE = re.compile(r'\b(429|502|503|504)\b')
+_HTTP_STATUS_RE = re.compile(r'\b(408|429|500|502|503|504)\b')
+_ALLOWED_AGY_ERROR_CODES = frozenset({
+    'agy_missing_result',
+    'agy_result_error',
+    'agy_invalid_response',
+    'agy_nonzero_exit',
+})
 
 
 class ModelCallError(RuntimeError):
@@ -32,13 +41,24 @@ class ModelCallError(RuntimeError):
 
 
 class _AgyTransportError(RuntimeError):
-    def __init__(self, code: str, *, retryable: bool, status_code: int | None = None):
+    def __init__(
+        self,
+        code: str,
+        *,
+        retryable: bool,
+        status_code: int | None = None,
+        exit_code: int | None = None,
+    ):
         super().__init__(code)
+        self.code = code
         self.retryable = retryable
         self.status_code = status_code
+        self.exit_code = exit_code
 
 
 def _is_retryable_agy_error(message: str) -> bool:
+    if _HTTP_STATUS_RE.search(message):
+        return True
     lowered = message.lower()
     return any(term in lowered for term in _RETRYABLE_AGY_TERMS)
 
@@ -75,6 +95,16 @@ def _usage_from_mapping(record) -> dict[str, int] | None:
     return None
 
 
+def _extract_result_payload(event) -> dict | None:
+    if not isinstance(event, dict):
+        return None
+    if event.get('event') == 'result' and isinstance(event.get('result'), dict):
+        return event['result']
+    if 'event' not in event and 'status' in event and ('response' in event or 'error' in event):
+        return event
+    return None
+
+
 def _parse_agy_stream(stdout: str) -> tuple[str, dict[str, int] | None]:
     result_payload = None
     for raw_line in stdout.splitlines():
@@ -85,12 +115,9 @@ def _parse_agy_stream(stdout: str) -> tuple[str, dict[str, int] | None]:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(event, dict):
-            continue
-        if event.get('event') == 'result' and isinstance(event.get('result'), dict):
-            result_payload = event['result']
-        elif 'status' in event and ('response' in event or 'error' in event):
-            result_payload = event
+        extracted = _extract_result_payload(event)
+        if extracted is not None:
+            result_payload = extracted
     if result_payload is None:
         text = stdout.strip()
         if text:
@@ -98,16 +125,13 @@ def _parse_agy_stream(stdout: str) -> tuple[str, dict[str, int] | None]:
                 parsed = json.loads(text)
             except json.JSONDecodeError:
                 parsed = None
-            if isinstance(parsed, dict):
-                if parsed.get('event') == 'result' and isinstance(parsed.get('result'), dict):
-                    result_payload = parsed['result']
-                elif 'status' in parsed and ('response' in parsed or 'error' in parsed):
-                    result_payload = parsed
+            result_payload = _extract_result_payload(parsed)
     if result_payload is None:
         raise _AgyTransportError('agy_missing_result', retryable=False)
-    status = str(result_payload.get('status', '')).upper()
-    if (status and status != 'SUCCESS') or result_payload.get('error'):
-        error_text = str(result_payload.get('error') or result_payload.get('message') or status)
+    raw_status = result_payload.get('status')
+    status = raw_status.strip().upper() if isinstance(raw_status, str) else ''
+    if status != 'SUCCESS' or result_payload.get('error'):
+        error_text = str(result_payload.get('error') or result_payload.get('message') or status or 'missing_status')
         raise _AgyTransportError(
             'agy_result_error',
             retryable=_is_retryable_agy_error(error_text),
@@ -133,7 +157,7 @@ def _agy_transport(*, model: str, prompt: str, timeout: float, config) -> tuple[
         '--print', '',
     ]
     payload = json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n'
-    with tempfile.TemporaryDirectory(prefix='agy-llm-') as cwd:
+    with tempfile.TemporaryDirectory(prefix='agy-llm-', ignore_cleanup_errors=True) as cwd:
         completed = subprocess.run(
             cmd,
             input=payload,
@@ -151,7 +175,8 @@ def _agy_transport(*, model: str, prompt: str, timeout: float, config) -> tuple[
         try:
             _parse_agy_stream(stdout)
         except _AgyTransportError as error:
-            if error.args[0] == 'agy_result_error':
+            if error.code == 'agy_result_error':
+                error.exit_code = completed.returncode
                 raise
             error_text = stderr if stderr.strip() else stdout
         else:
@@ -160,6 +185,7 @@ def _agy_transport(*, model: str, prompt: str, timeout: float, config) -> tuple[
             'agy_nonzero_exit',
             retryable=_is_retryable_agy_error(error_text),
             status_code=_extract_http_status(error_text),
+            exit_code=completed.returncode,
         )
     return _parse_agy_stream(stdout)
 
@@ -264,15 +290,31 @@ class ModelClient:
                     entry['elapsed_seconds'] = self.clock() - attempt_started
                     if isinstance(error, _AgyTransportError):
                         entry['http_status'] = error.status_code
+                        entry['error_code'] = error.code if error.code in _ALLOWED_AGY_ERROR_CODES else 'agy_error'
+                        if type(error.exit_code) is int:
+                            entry['exit_code'] = error.exit_code
                         retryable = error.retryable
                     elif isinstance(error, subprocess.TimeoutExpired):
                         entry['http_status'] = None
+                        entry['error_code'] = 'timeout_expired'
                         retryable = True
+                    elif isinstance(error, (TimeoutError, httpx.TimeoutException)) or type(error).__name__ == 'APITimeoutError':
+                        entry['http_status'] = None
+                        entry['error_code'] = 'timeout'
+                        retryable = True
+                    elif isinstance(error, (ConnectionError, httpx.NetworkError)) or type(error).__name__ == 'APIConnectionError':
+                        entry['http_status'] = None
+                        entry['error_code'] = 'connection_error'
+                        retryable = True
+                    elif isinstance(error, OSError):
+                        entry['http_status'] = None
+                        entry['error_code'] = 'os_error'
+                        retryable = False
                     else:
                         code = getattr(error, 'status_code', None) or getattr(error, 'code', None)
-                        entry['http_status'] = code if isinstance(code, int) else None
-                        retryable = code in (408, 429) or isinstance(code, int) and 500 <= code < 600
-                        retryable = retryable or isinstance(error, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.NetworkError)) or type(error).__name__ in {'APITimeoutError', 'APIConnectionError'}
+                        entry['http_status'] = code if type(code) is int else None
+                        entry['error_code'] = 'http_error' if entry['http_status'] is not None else 'provider_error'
+                        retryable = code in (408, 429) or type(code) is int and 500 <= code < 600
                     record['status'] = 'provider_error'
                     if not retryable:
                         raise ModelCallError('llm_nonretryable_error') from None

@@ -164,7 +164,9 @@ def test_text_transport_usage_is_unknown(tmp_path):
     assert record['elapsed_seconds'] >= 0
 
 
-def test_llm_provider_defaults_and_agy_settings():
+def test_llm_provider_defaults_and_agy_settings(monkeypatch):
+    for name in ('LLM_PROVIDER', 'AGY_CLI_PATH', 'AGY_MODEL'):
+        monkeypatch.delenv(name, raising=False)
     cfg = Settings(_env_file=None)
     assert cfg.llm_provider == 'auto'
     assert cfg.agy_cli_path == ''
@@ -405,5 +407,244 @@ def test_auto_provider_uses_available_agy_fallback_and_fails_when_none_available
     with pytest.raises(ModelCallError, match='llm_unavailable'):
         ModelClient(config=explicit_missing_cfg).generate('draft', 'input')
     assert len(calls) == 1
+
+
+def test_agy_capture_records_redacted_error_code_and_exit_code(monkeypatch, tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+    from src.llm import client as llm_client
+
+    fake_cli = tmp_path / 'agy.exe'
+    fake_cli.write_text('', encoding='utf-8')
+    cfg = Settings(
+        _env_file=None,
+        LLM_PROVIDER='agy',
+        AGY_CLI_PATH=str(fake_cli),
+        LLM_MAX_ATTEMPTS=1,
+    )
+
+    # Nonzero exit with secret stderr -> agy_nonzero_exit + exit_code
+    nonzero_dir = tmp_path / 'nonzero'
+    monkeypatch.setattr(
+        subprocess,
+        'run',
+        lambda *a, **k: SimpleNamespace(returncode=2, stdout='', stderr='unknown flag: --secret-flag'),
+    )
+    with pytest.raises(llm_client.ModelCallError, match='llm_nonretryable_error'):
+        llm_client.ModelClient(config=cfg).generate('draft', 'private-prompt', artifact_dir=nonzero_dir)
+    nonzero_text = next(nonzero_dir.glob('model-call-*.json')).read_text(encoding='utf-8')
+    assert 'secret-flag' not in nonzero_text and 'private-prompt' not in nonzero_text
+    nonzero_attempt = json.loads(nonzero_text)['attempts'][0]
+    assert nonzero_attempt['error_code'] == 'agy_nonzero_exit'
+    assert nonzero_attempt['exit_code'] == 2
+
+    # TimeoutExpired -> timeout_expired (no exit_code, no raw output)
+    timeout_dir = tmp_path / 'timeout'
+    def raise_timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5, output='raw-out-secret', stderr='raw-err-secret')
+    monkeypatch.setattr(subprocess, 'run', raise_timeout)
+    with pytest.raises(llm_client.ModelCallError, match='llm_attempts_exhausted'):
+        llm_client.ModelClient(config=cfg, sleep=lambda _: None).generate('draft', 'private-prompt', artifact_dir=timeout_dir)
+    timeout_text = next(timeout_dir.glob('model-call-*.json')).read_text(encoding='utf-8')
+    assert 'raw-out-secret' not in timeout_text and 'raw-err-secret' not in timeout_text and 'private-prompt' not in timeout_text
+    timeout_attempt = json.loads(timeout_text)['attempts'][0]
+    assert timeout_attempt['error_code'] == 'timeout_expired'
+    assert 'exit_code' not in timeout_attempt
+
+    # Nonzero exit with result error event -> agy_result_error + exit_code
+    result_err_dir = tmp_path / 'result_err'
+    monkeypatch.setattr(
+        subprocess,
+        'run',
+        lambda *a, **k: SimpleNamespace(
+            returncode=7,
+            stdout=json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': 'invalid model: secret-m'}}),
+            stderr='stderr-secret',
+        ),
+    )
+    with pytest.raises(llm_client.ModelCallError, match='llm_nonretryable_error'):
+        llm_client.ModelClient(config=cfg).generate('draft', 'private-prompt', artifact_dir=result_err_dir)
+    result_err_text = next(result_err_dir.glob('model-call-*.json')).read_text(encoding='utf-8')
+    assert 'secret-m' not in result_err_text and 'stderr-secret' not in result_err_text
+    result_err_attempt = json.loads(result_err_text)['attempts'][0]
+    assert result_err_attempt['error_code'] == 'agy_result_error'
+    assert result_err_attempt['exit_code'] == 7
+
+    # OSError -> os_error (non-retryable, no message leakage)
+    os_err_dir = tmp_path / 'os_err'
+    def raise_os_error(*args, **kwargs):
+        raise OSError('secret-os-detail')
+    monkeypatch.setattr(subprocess, 'run', raise_os_error)
+    with pytest.raises(llm_client.ModelCallError, match='llm_nonretryable_error'):
+        llm_client.ModelClient(config=cfg).generate('draft', 'private-prompt', artifact_dir=os_err_dir)
+    os_err_text = next(os_err_dir.glob('model-call-*.json')).read_text(encoding='utf-8')
+    assert 'secret-os-detail' not in os_err_text
+    assert json.loads(os_err_text)['attempts'][0]['error_code'] == 'os_error'
+
+    # Network timeout -> safe category error_code (no message leakage)
+    import httpx
+    net_dir = tmp_path / 'net_timeout'
+    def raise_net_timeout(**kwargs):
+        raise httpx.ReadTimeout('secret-url-token')
+    with pytest.raises(llm_client.ModelCallError, match='llm_attempts_exhausted'):
+        llm_client.ModelClient(transport=raise_net_timeout, config=config(LLM_MAX_ATTEMPTS=1)).generate(
+            'draft', 'private-prompt', artifact_dir=net_dir
+        )
+    net_text = next(net_dir.glob('model-call-*.json')).read_text(encoding='utf-8')
+    assert 'secret-url-token' not in net_text
+    assert json.loads(net_text)['attempts'][0]['error_code'] == 'timeout'
+
+
+def test_agy_temp_directory_uses_ignore_cleanup_errors(monkeypatch, tmp_path):
+    import subprocess
+    import tempfile
+    from types import SimpleNamespace
+    from src.llm import client as llm_client
+
+    fake_cli = tmp_path / 'agy.exe'
+    fake_cli.write_text('', encoding='utf-8')
+    seen_kwargs = {}
+    real_tempdir = tempfile.TemporaryDirectory
+
+    def spy_tempdir(*args, **kwargs):
+        seen_kwargs.update(kwargs)
+        return real_tempdir(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, 'TemporaryDirectory', spy_tempdir)
+    monkeypatch.setattr(
+        subprocess,
+        'run',
+        lambda *a, **k: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}),
+            stderr='',
+        ),
+    )
+    cfg = Settings(_env_file=None, LLM_PROVIDER='agy', AGY_CLI_PATH=str(fake_cli))
+    assert llm_client.ModelClient(config=cfg).generate('draft', 'input') == 'ok'
+    assert seen_kwargs.get('prefix') == 'agy-llm-'
+    assert seen_kwargs.get('ignore_cleanup_errors') is True
+
+
+@pytest.mark.parametrize(
+    ('message', 'expected_retryable', 'expected_status'),
+    [
+        ('request_id=15032 failed', False, None),
+        ('port 14290 closed', False, None),
+        ('authentication required', False, None),
+        ('invalid model: gemini-nope', False, None),
+        ('unknown flag: --bogus', False, None),
+        ('HTTP 500 Internal error', True, 500),
+        ('HTTP 408 Request Timeout', True, 408),
+        ('HTTP 429', True, 429),
+        ('HTTP 502', True, 502),
+        ('HTTP 503', True, 503),
+        ('HTTP 504', True, 504),
+        ('operation timed out', True, None),
+        ('RESOURCE_EXHAUSTED', True, None),
+        ('temporarily unavailable', True, None),
+        ('deadline exceeded', True, None),
+        ('connection reset by peer', True, None),
+        ('unexpected EOF', True, None),
+    ],
+)
+def test_agy_retry_classification_word_boundaries_and_terms(message, expected_retryable, expected_status):
+    from src.llm import client as llm_client
+
+    assert llm_client._is_retryable_agy_error(message) is expected_retryable
+    assert llm_client._extract_http_status(message) == expected_status
+
+
+def test_agy_missing_result_and_nonzero_exit_retry_driven_by_classification(monkeypatch, tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+    from src.llm import client as llm_client
+
+    fake_cli = tmp_path / 'agy.exe'
+    fake_cli.write_text('', encoding='utf-8')
+    cfg = Settings(
+        _env_file=None,
+        LLM_PROVIDER='agy',
+        AGY_CLI_PATH=str(fake_cli),
+        LLM_MAX_ATTEMPTS=2,
+    )
+
+    # request_id=15032 on nonzero exit must NOT be retried
+    calls = []
+    def fake_nonretry(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=1, stdout='', stderr='request_id=15032 failed')
+    monkeypatch.setattr(subprocess, 'run', fake_nonretry)
+    with pytest.raises(llm_client.ModelCallError, match='llm_nonretryable_error'):
+        llm_client.ModelClient(config=cfg, sleep=lambda _: None).generate('draft', 'input')
+    assert len(calls) == 1
+
+    # Exit 0 with no result event -> agy_missing_result, NOT retried
+    calls.clear()
+    def fake_missing(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({'event': 'init'}), stderr='')
+    monkeypatch.setattr(subprocess, 'run', fake_missing)
+    missing_dir = tmp_path / 'missing_result'
+    with pytest.raises(llm_client.ModelCallError, match='llm_nonretryable_error'):
+        llm_client.ModelClient(config=cfg, sleep=lambda _: None).generate('draft', 'input', artifact_dir=missing_dir)
+    assert len(calls) == 1
+    assert json.loads(next(missing_dir.glob('model-call-*.json')).read_text(encoding='utf-8'))['attempts'][0]['error_code'] == 'agy_missing_result'
+
+    # HTTP 500 on nonzero exit IS retried then succeeds
+    calls.clear()
+    def fake_retry_500(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 1:
+            return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 500 backend error')
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}),
+            stderr='',
+        )
+    monkeypatch.setattr(subprocess, 'run', fake_retry_500)
+    assert llm_client.ModelClient(config=cfg, sleep=lambda _: None).generate('draft', 'input') == 'ok'
+    assert len(calls) == 2
+
+
+def test_usage_from_mapping_and_parse_agy_stream_edge_cases():
+    from src.llm import client as llm_client
+
+    # _usage_from_mapping rejects bool, negative, and partial dicts
+    assert llm_client._usage_from_mapping({'input_tokens': True, 'output_tokens': 1, 'total_tokens': 2}) is None
+    assert llm_client._usage_from_mapping({'input_tokens': -1, 'output_tokens': 1, 'total_tokens': 0}) is None
+    assert llm_client._usage_from_mapping({'input_tokens': 10, 'output_tokens': 5}) is None
+    assert llm_client._usage_from_mapping({'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15}) == {
+        'input_tokens': 10,
+        'output_tokens': 5,
+        'total_tokens': 15,
+    }
+
+    # Non-result events carrying status must be ignored
+    stream = '\n'.join([
+        json.dumps({'event': 'tool_call', 'status': 'ERROR', 'error': 'HTTP 500 ignore me'}),
+        json.dumps({'event': 'step', 'status': 'SUCCESS', 'response': 'wrong event'}),
+        json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'real answer'}}),
+    ])
+    assert llm_client._parse_agy_stream(stream) == ('real answer', None)
+
+    # Single-line non-result event carrying status must raise agy_missing_result
+    with pytest.raises(llm_client._AgyTransportError) as missing_exc:
+        llm_client._parse_agy_stream(json.dumps({'event': 'progress', 'status': 'SUCCESS', 'response': 'nope'}))
+    assert missing_exc.value.code == 'agy_missing_result'
+
+    # Single-object fallback without 'event' still works
+    assert llm_client._parse_agy_stream(json.dumps({'status': 'SUCCESS', 'response': 'fallback ok'})) == ('fallback ok', None)
+
+    # Missing, empty, or None status on result event fails closed
+    for bad_result in (
+        {'response': 'should fail'},
+        {'status': '', 'response': 'should fail'},
+        {'status': None, 'response': 'should fail'},
+    ):
+        with pytest.raises(llm_client._AgyTransportError) as status_exc:
+            llm_client._parse_agy_stream(json.dumps({'event': 'result', 'result': bad_result}))
+        assert status_exc.value.code == 'agy_result_error'
+        assert status_exc.value.retryable is False
 
 
