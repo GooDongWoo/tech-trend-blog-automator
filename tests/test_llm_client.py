@@ -350,3 +350,60 @@ def test_agy_provider_nonretryable_auth_error_stops_immediately(monkeypatch, tmp
     capture_text = next(tmp_path.glob('model-call-*.json')).read_text(encoding='utf-8')
     assert 'secret-token' not in capture_text and 'private' not in capture_text
 
+
+def test_auto_provider_uses_available_agy_fallback_and_fails_when_none_available(monkeypatch, tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+    from src.llm.client import ModelClient, ModelCallError
+
+    fake_cli = tmp_path / 'agy.exe'
+    fake_cli.write_text('', encoding='utf-8')
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "event": "result",
+                "result": {"status": "SUCCESS", "response": "from agy fallback", "usage": None},
+            }),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    cfg = Settings(
+        _env_file=None,
+        LLM_PROVIDER='auto',
+        GEMINI_API_KEY='',
+        OPENAI_API_KEY='',
+        AGY_CLI_PATH=str(fake_cli),
+        LLM_FALLBACK_MODELS=['agy:gemini-4-neon-medium'],
+    )
+    assert ModelClient(config=cfg).generate('draft', 'input') == 'from agy fallback'
+    assert len(calls) == 1
+    assert 'gemini-4-neon-medium' in calls[0]
+
+    no_provider_cfg = Settings(
+        _env_file=None,
+        LLM_PROVIDER='auto',
+        GEMINI_API_KEY='',
+        OPENAI_API_KEY='',
+        LLM_FALLBACK_MODELS=[],
+    )
+    with pytest.raises(ModelCallError, match='llm_unavailable'):
+        ModelClient(config=no_provider_cfg).generate('draft', 'input')
+
+    explicit_missing_cfg = Settings(
+        _env_file=None,
+        LLM_PROVIDER='openai',
+        GEMINI_API_KEY='',
+        OPENAI_API_KEY='',
+        AGY_CLI_PATH=str(fake_cli),
+        LLM_FALLBACK_MODELS=['agy:gemini-4-neon-medium'],
+    )
+    with pytest.raises(ModelCallError, match='llm_unavailable'):
+        ModelClient(config=explicit_missing_cfg).generate('draft', 'input')
+    assert len(calls) == 1
+
+

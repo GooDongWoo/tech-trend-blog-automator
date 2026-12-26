@@ -228,8 +228,13 @@ class ModelClient:
         record = {'stage': stage, 'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
                   'max_output_tokens': max_output_tokens, 'attempts': [], 'status': 'unavailable'}
         try:
-            if self.transport is None and not any(_provider_available(p) for p, _ in models):
-                raise ModelCallError('llm_unavailable')
+            if self.transport is None:
+                if provider_mode == 'auto':
+                    models = [entry for entry in models if _provider_available(entry[0])]
+                    if not models:
+                        raise ModelCallError('llm_unavailable')
+                elif not _provider_available(primary[0]):
+                    raise ModelCallError('llm_unavailable')
             for attempt in range(cfg.llm_max_attempts):
                 remaining = deadline - self.clock()
                 if remaining <= 0:
