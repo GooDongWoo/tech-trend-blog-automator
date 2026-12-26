@@ -162,3 +162,25 @@ def test_text_transport_usage_is_unknown(tmp_path):
     record = json.loads(next(tmp_path.glob('*.json')).read_text())
     assert record['attempts'][0]['usage'] is None
     assert record['elapsed_seconds'] >= 0
+
+
+def test_llm_provider_defaults_and_agy_settings():
+    cfg = Settings(_env_file=None)
+    assert cfg.llm_provider == 'auto'
+    assert cfg.agy_cli_path == ''
+    assert cfg.agy_model == 'gemini-4-neon-medium'
+
+    agy_cfg = Settings(
+        _env_file=None,
+        LLM_PROVIDER='agy',
+        AGY_CLI_PATH='C:/Users/dongwoo/.gemini/bin/agy.exe',
+        AGY_MODEL='gemini-4-neon-high',
+    )
+    assert agy_cfg.llm_provider == 'agy'
+    assert agy_cfg.agy_cli_path == 'C:/Users/dongwoo/.gemini/bin/agy.exe'
+    assert agy_cfg.agy_model == 'gemini-4-neon-high'
+
+
+def test_invalid_llm_provider_rejected():
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, LLM_PROVIDER='unknown')

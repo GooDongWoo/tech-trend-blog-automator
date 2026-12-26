@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from typing import Literal
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 
@@ -23,6 +24,9 @@ class Settings(BaseSettings):
     editorial_quality_gate_report: Path | None = Field(default=None, alias="EDITORIAL_QUALITY_GATE_REPORT")
 
     # LLM
+    llm_provider: Literal["auto", "agy", "gemini", "openai"] = Field(default="auto", alias="LLM_PROVIDER")
+    agy_cli_path: str = Field(default="", alias="AGY_CLI_PATH")
+    agy_model: str = Field(default="gemini-4-neon-medium", alias="AGY_MODEL")
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-3.8-flash", alias="GEMINI_MODEL")
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
