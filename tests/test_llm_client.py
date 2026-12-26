@@ -184,3 +184,169 @@ def test_llm_provider_defaults_and_agy_settings():
 def test_invalid_llm_provider_rejected():
     with pytest.raises(ValueError):
         Settings(_env_file=None, LLM_PROVIDER='unknown')
+
+
+def test_agy_provider_runs_stream_json_in_isolated_cwd_and_captures_usage(monkeypatch, tmp_path):
+    from pathlib import Path
+    import subprocess
+    from types import SimpleNamespace
+    from src.llm import client as llm_client
+
+    fake_cli = tmp_path / 'agy.exe'
+    fake_cli.write_text('', encoding='utf-8')
+    recorded = {}
+
+    def fake_run(cmd, **kwargs):
+        recorded['cmd'] = cmd
+        recorded['input'] = kwargs['input']
+        recorded['cwd'] = kwargs['cwd']
+        recorded['timeout'] = kwargs['timeout']
+        assert kwargs['cwd'] != str(tmp_path)
+        assert list(Path(kwargs['cwd']).iterdir()) == []
+        stdout = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "conv-1"}),
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-1",
+                    "status": "SUCCESS",
+                    "response": "draft answer\n",
+                    "duration_seconds": 3.5,
+                    "num_turns": 1,
+                    "usage": {
+                        "input_tokens": 120,
+                        "output_tokens": 45,
+                        "thinking_tokens": 20,
+                        "total_tokens": 165,
+                    },
+                },
+            }),
+        ])
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="warning: harmless")
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    cfg = Settings(
+        _env_file=None,
+        LLM_PROVIDER='agy',
+        AGY_CLI_PATH=str(fake_cli),
+        AGY_MODEL='gemini-4-neon-medium',
+        LLM_REQUEST_TIMEOUT_SECONDS=120,
+        LLM_STAGE_TIMEOUT_SECONDS=180,
+    )
+    now = [0.0]
+    def clock():
+        now[0] += 0.5
+        return now[0]
+
+    result = llm_client.ModelClient(config=cfg, clock=clock).generate(
+        'draft', 'private long prompt', artifact_dir=tmp_path
+    )
+    assert result == 'draft answer\n'
+    assert recorded['cmd'][0] == str(fake_cli)
+    assert '--model' in recorded['cmd'] and 'gemini-4-neon-medium' in recorded['cmd']
+    assert '--disable-slash-commands' in recorded['cmd']
+    assert '--input-format' in recorded['cmd'] and '--output-format' in recorded['cmd']
+    assert json.loads(recorded['input'].strip()) == {
+        "event": "user",
+        "message": {"content": "private long prompt"},
+    }
+    capture_text = next(tmp_path.glob('model-call-*.json')).read_text(encoding='utf-8')
+    assert 'private long prompt' not in capture_text
+    assert 'harmless' not in capture_text
+    capture = json.loads(capture_text)
+    assert capture['status'] == 'success'
+    assert capture['attempts'][0]['provider'] == 'agy'
+    assert capture['attempts'][0]['model'] == 'gemini-4-neon-medium'
+    assert capture['attempts'][0]['usage'] == {
+        'input_tokens': 120,
+        'output_tokens': 45,
+        'total_tokens': 165,
+    }
+
+
+def test_agy_provider_retries_on_timeout_then_succeeds(monkeypatch, tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+    from src.llm import client as llm_client
+
+    fake_cli = tmp_path / 'agy.exe'
+    fake_cli.write_text('', encoding='utf-8')
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "event": "result",
+                "result": {"status": "SUCCESS", "response": "recovered", "usage": None},
+            }),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    cfg = Settings(
+        _env_file=None,
+        LLM_PROVIDER='agy',
+        AGY_CLI_PATH=str(fake_cli),
+        AGY_MODEL='gemini-4-neon-medium',
+        LLM_FALLBACK_MODELS=['agy:gemini-helium-medium'],
+        LLM_MAX_ATTEMPTS=2,
+        LLM_REQUEST_TIMEOUT_SECONDS=60,
+        LLM_STAGE_TIMEOUT_SECONDS=120,
+    )
+    output = llm_client.ModelClient(config=cfg, sleep=lambda _: None).generate('draft', 'input')
+    assert output == 'recovered'
+    assert len(calls) == 2
+    assert 'gemini-4-neon-medium' in calls[0]
+    assert 'gemini-helium-medium' in calls[1]
+
+
+def test_agy_provider_missing_binary_raises_unavailable(tmp_path):
+    from src.llm.client import ModelClient, ModelCallError
+
+    cfg = Settings(
+        _env_file=None,
+        LLM_PROVIDER='agy',
+        AGY_CLI_PATH=str(tmp_path / 'missing-agy.exe'),
+    )
+    with pytest.raises(ModelCallError, match='llm_unavailable'):
+        ModelClient(config=cfg).generate('draft', 'input')
+
+
+def test_agy_provider_nonretryable_auth_error_stops_immediately(monkeypatch, tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+    from src.llm.client import ModelClient, ModelCallError
+
+    fake_cli = tmp_path / 'agy.exe'
+    fake_cli.write_text('', encoding='utf-8')
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(
+            returncode=1,
+            stdout=json.dumps({
+                "event": "result",
+                "result": {"status": "ERROR", "error": "authentication required: secret-token"},
+            }),
+            stderr="secret-token",
+        )
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    cfg = Settings(
+        _env_file=None,
+        LLM_PROVIDER='agy',
+        AGY_CLI_PATH=str(fake_cli),
+        LLM_FALLBACK_MODELS=['agy:gemini-helium-medium'],
+        LLM_MAX_ATTEMPTS=2,
+    )
+    with pytest.raises(ModelCallError, match='llm_nonretryable_error'):
+        ModelClient(config=cfg).generate('draft', 'private', artifact_dir=tmp_path)
+    assert len(calls) == 1
+    capture_text = next(tmp_path.glob('model-call-*.json')).read_text(encoding='utf-8')
+    assert 'secret-token' not in capture_text and 'private' not in capture_text
+

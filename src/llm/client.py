@@ -1,6 +1,10 @@
 """Bounded provider calls; diagnostics contain metadata, never request content."""
 import hashlib
 import json
+import re
+import shutil
+import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -8,12 +12,161 @@ import httpx
 
 from config import settings
 
+_RETRYABLE_AGY_TERMS = (
+    'timeout',
+    'rate limit',
+    'quota',
+    '429',
+    '503',
+    '502',
+    '504',
+    'unavailable',
+    'overloaded',
+    'connection',
+)
+_HTTP_STATUS_RE = re.compile(r'\b(429|502|503|504)\b')
+
 
 class ModelCallError(RuntimeError):
     """Safe machine-readable provider failure, without provider response text."""
 
 
+class _AgyTransportError(RuntimeError):
+    def __init__(self, code: str, *, retryable: bool, status_code: int | None = None):
+        super().__init__(code)
+        self.retryable = retryable
+        self.status_code = status_code
+
+
+def _is_retryable_agy_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(term in lowered for term in _RETRYABLE_AGY_TERMS)
+
+
+def _extract_http_status(message: str) -> int | None:
+    match = _HTTP_STATUS_RE.search(message)
+    return int(match.group(1)) if match else None
+
+
+def _resolve_agy_cli(config) -> str | None:
+    configured = (getattr(config, 'agy_cli_path', '') or '').strip()
+    if configured:
+        path = Path(configured).expanduser()
+        if path.is_file():
+            return str(path)
+        return shutil.which(configured)
+    found = shutil.which('agy')
+    if found:
+        return found
+    for name in ('agy.exe', 'agy'):
+        candidate = Path.home() / '.gemini' / 'bin' / name
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _usage_from_mapping(record) -> dict[str, int] | None:
+    if not isinstance(record, dict):
+        return None
+    keys = ('input_tokens', 'output_tokens', 'total_tokens')
+    values = {key: record.get(key) for key in keys}
+    if all(type(value) is int and value >= 0 for value in values.values()):
+        return values
+    return None
+
+
+def _parse_agy_stream(stdout: str) -> tuple[str, dict[str, int] | None]:
+    result_payload = None
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get('event') == 'result' and isinstance(event.get('result'), dict):
+            result_payload = event['result']
+        elif 'status' in event and ('response' in event or 'error' in event):
+            result_payload = event
+    if result_payload is None:
+        text = stdout.strip()
+        if text:
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                if parsed.get('event') == 'result' and isinstance(parsed.get('result'), dict):
+                    result_payload = parsed['result']
+                elif 'status' in parsed and ('response' in parsed or 'error' in parsed):
+                    result_payload = parsed
+    if result_payload is None:
+        raise _AgyTransportError('agy_missing_result', retryable=False)
+    status = str(result_payload.get('status', '')).upper()
+    if (status and status != 'SUCCESS') or result_payload.get('error'):
+        error_text = str(result_payload.get('error') or result_payload.get('message') or status)
+        raise _AgyTransportError(
+            'agy_result_error',
+            retryable=_is_retryable_agy_error(error_text),
+            status_code=_extract_http_status(error_text),
+        )
+    response = result_payload.get('response')
+    if not isinstance(response, str):
+        raise _AgyTransportError('agy_invalid_response', retryable=False)
+    return response, _usage_from_mapping(result_payload.get('usage'))
+
+
+def _agy_transport(*, model: str, prompt: str, timeout: float, config) -> tuple[str, dict[str, int] | None]:
+    cli = _resolve_agy_cli(config)
+    if cli is None:
+        raise ModelCallError('llm_unavailable')
+    cmd = [
+        cli,
+        '--model', model,
+        '--disable-slash-commands',
+        '--print-timeout', f'{max(1, int(timeout))}s',
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--print', '',
+    ]
+    payload = json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n'
+    with tempfile.TemporaryDirectory(prefix='agy-llm-') as cwd:
+        completed = subprocess.run(
+            cmd,
+            input=payload,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            cwd=cwd,
+            timeout=timeout + 15,
+            check=False,
+        )
+    stdout = completed.stdout or ''
+    stderr = completed.stderr or ''
+    if completed.returncode != 0:
+        try:
+            _parse_agy_stream(stdout)
+        except _AgyTransportError as error:
+            if error.args[0] == 'agy_result_error':
+                raise
+            error_text = stderr if stderr.strip() else stdout
+        else:
+            error_text = stderr
+        raise _AgyTransportError(
+            'agy_nonzero_exit',
+            retryable=_is_retryable_agy_error(error_text),
+            status_code=_extract_http_status(error_text),
+        )
+    return _parse_agy_stream(stdout)
+
+
 def _sdk_transport(*, provider, model, prompt, timeout, max_output_tokens, config):
+    if provider == 'agy':
+        return _agy_transport(model=model, prompt=prompt, timeout=timeout, config=config)
     if provider == 'gemini':
         from google import genai
         from google.genai import types
@@ -50,20 +203,32 @@ class ModelClient:
         if max_output_tokens <= 0:
             raise ValueError('max_output_tokens must be positive')
         cfg = self.config
-        primary = ('gemini', cfg.gemini_model) if cfg.gemini_api_key else ('openai', cfg.openai_model)
+        provider_mode = getattr(cfg, 'llm_provider', 'auto')
+        if provider_mode == 'agy':
+            primary = ('agy', cfg.agy_model)
+        elif provider_mode == 'gemini':
+            primary = ('gemini', cfg.gemini_model)
+        elif provider_mode == 'openai':
+            primary = ('openai', cfg.openai_model)
+        else:
+            primary = ('gemini', cfg.gemini_model) if cfg.gemini_api_key else ('openai', cfg.openai_model)
         models = [primary]
         for value in cfg.llm_fallback_models:
             provider, separator, model = value.partition(':')
-            if not separator or provider not in {'gemini', 'openai'} or not model:
-                raise ValueError('fallback models require gemini:model or openai:model')
+            if not separator or provider not in {'agy', 'gemini', 'openai'} or not model:
+                raise ValueError('fallback models require agy:model, gemini:model, or openai:model')
             if (provider, model) not in models:
                 models.append((provider, model))
+        def _provider_available(provider_name: str) -> bool:
+            if provider_name == 'agy':
+                return _resolve_agy_cli(cfg) is not None
+            return bool(getattr(cfg, f'{provider_name}_api_key'))
         started = self.clock()
         deadline = started + cfg.llm_stage_timeout_seconds
         record = {'stage': stage, 'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
                   'max_output_tokens': max_output_tokens, 'attempts': [], 'status': 'unavailable'}
         try:
-            if not cfg.gemini_api_key and not cfg.openai_api_key and self.transport is None:
+            if self.transport is None and not any(_provider_available(p) for p, _ in models):
                 raise ModelCallError('llm_unavailable')
             for attempt in range(cfg.llm_max_attempts):
                 remaining = deadline - self.clock()
@@ -71,7 +236,7 @@ class ModelClient:
                     record['status'] = 'deadline_exhausted'
                     raise ModelCallError('llm_deadline_exhausted')
                 provider, model = models[min(attempt, len(models) - 1)]
-                if self.transport is None and not getattr(cfg, f'{provider}_api_key'):
+                if self.transport is None and not _provider_available(provider):
                     record['status'] = 'unavailable'
                     raise ModelCallError('llm_unavailable')
                 timeout = min(cfg.llm_request_timeout_seconds, remaining)
@@ -85,12 +250,24 @@ class ModelClient:
                         output = self.transport(**request)
                     else:
                         output, entry['usage'] = _sdk_transport(**request, config=cfg)
+                except ModelCallError as error:
+                    entry['elapsed_seconds'] = self.clock() - attempt_started
+                    if str(error) == 'llm_unavailable':
+                        record['status'] = 'unavailable'
+                    raise
                 except Exception as error:
                     entry['elapsed_seconds'] = self.clock() - attempt_started
-                    code = getattr(error, 'status_code', None) or getattr(error, 'code', None)
-                    entry['http_status'] = code if isinstance(code, int) else None
-                    retryable = code in (408, 429) or isinstance(code, int) and 500 <= code < 600
-                    retryable = retryable or isinstance(error, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.NetworkError)) or type(error).__name__ in {'APITimeoutError', 'APIConnectionError'}
+                    if isinstance(error, _AgyTransportError):
+                        entry['http_status'] = error.status_code
+                        retryable = error.retryable
+                    elif isinstance(error, subprocess.TimeoutExpired):
+                        entry['http_status'] = None
+                        retryable = True
+                    else:
+                        code = getattr(error, 'status_code', None) or getattr(error, 'code', None)
+                        entry['http_status'] = code if isinstance(code, int) else None
+                        retryable = code in (408, 429) or isinstance(code, int) and 500 <= code < 600
+                        retryable = retryable or isinstance(error, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.NetworkError)) or type(error).__name__ in {'APITimeoutError', 'APIConnectionError'}
                     record['status'] = 'provider_error'
                     if not retryable:
                         raise ModelCallError('llm_nonretryable_error') from None
