@@ -1,84 +1,106 @@
 # Tech Trend Blog Automator
 
-Collect and curate technical topics, then create Korean developer drafts with an inspectable source packet, editorial brief, claim map and validation report. The runtime policy is `src/editorial/policy.md`; `AGENTS.md` is maintenance guidance.
+**Google Antigravity Cloud Automations (Remote Agents)** 기반의 근거 중심 한국어 기술 블로그 자동화 파이프라인입니다.  
+로컬 PC, Telegram 봇, 로컬 Qdrant, 외부 LLM API 키 없이 매일 `08:30 KST`에 클라우드에서 **6-세션 멀티에이전트(`Gemini Neon (High)`)** + **결정적 Python CLI 검증**을 실행해 Jekyll 블로그 레포에 **Draft PR**을 생성하고, Antigravity 모바일 대화방에서 원문 전문 검토·수정·발행까지 완료합니다.
 
-**Telegram runs in shadow mode by default.** It delivers complete draft/report attachments, source links, exact hashes and revision controls. Publication requires exact reviewed approval and either an explicitly scoped one-post trial or the production quality/cutover gates. No production cutover has been performed.
+- 클라우드 설정 가이드: [docs/cloud-automation-setup.md](docs/cloud-automation-setup.md)
+- 시스템 아키텍처: [docs/architecture.md](docs/architecture.md)
+- 오케스트레이터 스킬: [.agents/skills/blog-workflow/SKILL.md](.agents/skills/blog-workflow/SKILL.md)
+- 런타임 편집 정책: [src/editorial/policy.md](src/editorial/policy.md) (`policy_version: 1.2`)
+- 유지보수 규칙: [AGENTS.md](AGENTS.md)
 
-Current implementation, verification boundaries and pending quality work: [refactor status](docs/refactor-status.md). See the [current architecture](docs/architecture.md) and [change log](docs/changelog.md) for the flow and changes.
+---
 
-## Draft and publication workflow
+## 6-Session Cloud Workflow
 
-1. Collect topics from GeekNews, GitHub, Hacker News, Reddit, Hugging Face and arXiv, then curate using available user context. Vault notes describe interests and constraints; they do not prove firsthand experience.
-2. Fetch bounded source snapshots and retain their hashes and source locations. Missing evidence produces `NEEDS_RESEARCH`.
-3. Build a source-grounded brief, generate a mapped draft and validate it. At most two targeted revisions are allowed. Failures produce `NEEDS_REVISION`; no success-shaped fallback article is written.
-4. Select optional inspected, permitted media. The bundled historical GIFs are currently excluded because provenance/permission remains unknown.
-5. Persist a local review bundle and deliver the complete draft and report in Telegram. Approval binds the reviewed content and bundle hashes, reviewer and revision.
-6. After an independently authorized cutover, an approved draft can be published through a separate button. Git push confirmation precedes Vault sync. Vault indexing is never triggered.
+모든 6개 세션은 **`Gemini Neon (High)` (`Gemini 4 Neon (High)`)** 모델로 실행됩니다.
 
-The historical `docs/architecture.json`, `docs/architecture.html` and PNG exports describe the pre-refactor route. The JSON metadata and HTML viewer are marked as historical; the PNGs remain preserved records. Use [the current architecture](docs/architecture.md) for the implemented flow and [the design](docs/superpowers/specs/2026-10-07-evidence-led-blog-pipeline-design.md) for the original requirements.
+1. **Session 1 — Orchestrator**: 매일 `08:30 KST` (`CRON_TZ=Asia/Seoul 30 8 * * *`)에 시작되는 단일 진입 대화방(모바일 검토 스레드).
+2. **Session 2 — Topic Scout**: `main.py context --days 30`, `main.py collect`, `gh` 최근 30일 활동 조회 및 중복 제거(`_posts/`, `gh pr list --state all`, `state/cloud_history.json`)를 거쳐 서로 다른 외부 기술 트렌드 후보 **3개** 선정.
+3. **Sessions 3–5 — 3 Parallel Research & Draft Writers**: 후보 3개를 병렬로 분담해 `main.py snapshot`으로 원문 SHA-256 근거 패킷을 수집하고, `src/editorial/policy.md` (`policy_version: 1.2`)에 따라 한국어 기술 초안(`draft.json` + `draft.md`) 작성 및 `main.py validate` 실행(최대 2회 부분 수정, 근거 부족 시 `NEEDS_RESEARCH` / 실패 시 `NEEDS_REVISION` 정직 보고).
+4. **Session 6 — Independent Validator**: 3개 번들을 독립 감사하여 `packet.json` 대조 기반 `verdicts.json` 생성, `main.py validate --vault` 재실행, 비공개 Vault 누출·미출처 수치·경험 날조 차단, 기술 깊이 및 판단 명확성 채점 후 1순위 우승안과 차선 후보 추천.
+5. **Orchestrator Finalization & Mobile Follow-ups**:
+   - 우승 번들로 블로그 레포에 `draft/YYYY-MM-DD-<slug>` 브랜치 생성 → `main.py prepare-post` → 푸시 → `gh pr create --draft` 오픈.
+   - `main.py history-record`로 `state/cloud_history.json` 업데이트 커밋/푸시.
+   - 모바일 대화방에 Draft PR 링크, 한국어 글 전문, 출처·검증 요약, 2·3순위 요약을 출력.
+   - 같은 대화방에서 후속 명령 처리:
+     - 발행: `"발행해줘"` / `"PR 머지해줘"` (`gh pr ready` + `gh pr merge`)
+     - 부분 수정: `"<섹션> 수정해줘"` (수정 → 재검증 → 같은 Draft PR 브랜치에 푸시)
+     - 후보 교체: `"2번 후보로 올려줘"` (차선 번들로 Draft PR 생성)
 
-## Installation and configuration
+---
 
-Python 3.11+, Git, a Telegram token and a configured model provider are required for online operation. Offline tests and evaluation use local fixtures without credentials.
+## Mounted Repositories & Safety Boundaries
 
-    python -m venv .venv
-    .venv\Scripts\Activate.ps1
-    python -m pip install -r requirements.txt -r requirements-dev.txt
+하나의 Antigravity Remote Agent 프로젝트에 동일 소유자(`GooDongWoo`)의 3개 레포를 마운트합니다:
 
-Copy `.env.example` to `.env` and configure `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `BLOG_REPO_PATH`, `BLOG_BASE_URL` and `OBSIDIAN_VAULT_PATH`. Group chats also require `TELEGRAM_REVIEWER_USER_ID`. Set `SCHEDULE_TIME` for the daily briefing.
+- `tech-trend-blog-automator`: 스킬, 편집 정책, 결정적 Python CLI, `state/cloud_history.json`
+- `<username>.github.io`: Jekyll `_posts/YYYY-MM-DD-<slug>.md` 대상 (Draft PR 전용, `main` 브랜치 보호)
+- `<private-obsidian-vault>`: **STRICTLY READ-ONLY** (수정·커밋·푸시·색인 금지; Obsidian Git 충돌 방지 및 비공개 내용 누출 차단)
 
-Retain these defaults while evaluating:
+---
 
-    EDITORIAL_SHADOW_MODE=true
-    EDITORIAL_CUTOVER_AUTHORIZED=false
-    EDITORIAL_QUALITY_GATE_REPORT=
+## Deterministic CLI Reference (`main.py`)
 
-Disabling shadow mode alone does not enable publication. Telegram checks a locally saved evaluation report with real, hash-bound human reviews across multiple topic types and a separate explicit cutover authorization. A passing report is evidence for the operator's decision; it never authorizes that decision by itself. The bundled synthetic evaluation can never pass this gate.
+Python 레이어는 외부 LLM 호출 없이 수집·스냅샷·검증·포스트 생성·히스토리 기록만 결정적으로 처리합니다.
 
-The shared CLI/Telegram authorization requires the current delivered draft ID/hash and reviewer. Shadow runs cannot publish. Ordinary evaluation must use temporary paths. After the user sees and explicitly approves the full review, a separately authorized one-post trial can elevate that exact run/revision through `trial`. This does not authorize production cutover or waive research, validation, manifest/hash or reviewer checks.
+```bash
+# 1. 최근 30일 Read-Only Vault 컨텍스트 + 기존 포스트/히스토리 요약
+python main.py context [--vault PATH] [--blog-repo PATH] [--history PATH] [--days 30]
 
-For that separately authorized trial only:
+# 2. 외부 기술 트렌드 수집 및 중복 필터링 (GeekNews, GitHub, HN, Reddit, HF, arXiv)
+python main.py collect [--limit-per-source 10] [--history PATH] [--blog-repo PATH]
 
-    python main.py trial RUN DRAFT SHA --reviewer REVIEWER
-    python main.py publish RUN DRAFT SHA --reviewer REVIEWER
+# 3. 원문 HTML/README/PDF 스냅샷 수집 및 SHA-256 근거 패킷(packet.json) 생성
+python main.py snapshot --url URL --title TITLE --question QUESTION --out DIR [--extra-url URL ...]
 
-An explicitly scoped trial can write the configured blog and Vault while global shadow remains enabled. Confirmed Git push precedes Vault sync; indexing is never triggered. Existing legacy reviews need explicit `review-legacy` delivery before scoped workflow authorization; see the [command guide](docs/natural-language-workflow.md).
+# 4. 정적 규칙·주장 매핑·수치·경험·독립 패러프레이즈(verdicts.json)·Vault 누출 검증
+python main.py validate --bundle DIR [--vault PATH]
 
-## Usage
+# 5. 검증 통과 번들을 Jekyll _posts/YYYY-MM-DD-<slug>.md로 출력 (재검증 포함)
+python main.py prepare-post --bundle DIR --blog-repo PATH --slug SLUG [--vault PATH]
 
-    python main.py bot
-    python main.py send-briefing
-    python main.py test-pipeline
+# 6. 실행 이력을 state/cloud_history.json에 기록
+python main.py history-record [--history PATH] --date YYYY-MM-DD --title TITLE --url URL --slug SLUG \
+  [--pr-url URL] [--pr-number INT] [--status draft_pr|skipped|rejected] [--candidates-json PATH]
+```
 
-`/now` and `/trend` request a briefing. Selecting a topic sends a complete local review bundle. Review approval records the exact draft; it performs no Git or Vault write. Regeneration supersedes the old approval button.
+---
 
-For natural-language requests use the discoverable repository [blog-workflow skill](.agents/skills/blog-workflow/SKILL.md). “Vault 보고 주제 텔레그램으로 보내줘” maps to `briefing --mode shadow`; “계속해줘” resumes the saved `run_id`. The [workflow guide](docs/natural-language-workflow.md) covers selection, directed section revision, user-visible full review, exact approval, trial/publication and durable failure recovery. `--intent` records routing context, not an unrestricted writing prompt.
+## Quickstart (Local Offline Development & Tests)
 
-The shared configurable `OPENAI_MODEL` default is `gpt-4o-mini` (the writer formerly used `gpt-4o`); `LLM_FALLBACK_MODELS` explicitly names any fallbacks. This states configuration, not live model availability.
+로컬 개발 및 오프라인 검증에는 Python 3.11+만 필요하며, 외부 자격 증명이나 라이브 블로그/Vault 접근 없이 실행됩니다.
 
-`test-pipeline` performs online collection/model work unless dependencies are explicitly injected; its draft output defaults to a temporary review directory. It is not the offline test command.
+```bash
+python -m venv .venv
+.venv\Scripts\Activate.ps1   # Linux/macOS: source .venv/bin/activate
+python -m pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest -q
+```
 
-## Offline evaluation and tests
+클라우드 자동화 구축 전체 절차는 [docs/cloud-automation-setup.md](docs/cloud-automation-setup.md)를 참고하세요.
 
-    python -m pytest -q
-    python -m scripts.evaluate_drafts --output temp/evaluation-example
+---
 
-The output directory must be new/empty and outside configured blog/Vault paths. Results include `report.json`, a private variant key, and an anonymous `blind/` packet with draft/source files and a pending human score sheet. Share only the blind directory before scoring. Agents are not human raters.
+## Repository Structure
 
-**All eight historical baseline topics lack their frozen original source inputs, original model responses, prompts and budgets.** Stagehand, ai-memory, GAVEL, cua, ponytail, OpenID Foundation, PageIndex and browser communication are marked unreproducible for all four variants. No same-source historical ablation or article-quality uplift is claimed. Current pages must not be substituted for historical inputs.
-
-The bundled synthetic queue fixture replays four stage labels: old one-shot output, packet output, packet plus validator, and full drafting/validator/targeted-repair flow. It is a hand-authored diagnostic, with no model call. It tests harness behavior only; one-shot/packet generations are not reexecuted, and full replay omits media. Real captures require declared matching model/budget, source/output/prompt hashes, capture metadata, and exact prompt matching for full replay.
-
-The model-only report records unsupported-claim spans, first-person spans without logs, mapped-source coverage and issue codes. Human scores, meme fit and cost remain **not measured**. Durable `workflow_receipt` summaries separately expose captured SDK tokens/call time when available and operator interventions; missing or synthetic measurements stay null. Offline replay time measures local Python work only. Source mappings are not factual verification; a first-person span without a log is not proof that a real author fabricated an experience.
-
-Release remains blocked until real blinded human review supplies zero critical defects and mean technical depth and decision clarity of at least 4/5 for every included topic type, with required-type coverage enforced separately. IDs must be unique and reviews bind valid SHA-256 hashes; unbound or duplicate records fail the gate. See [evaluation evidence, rubric and recovery](docs/editorial-evaluation.md). The temporary Git/fake-push/temporary-Vault rehearsal in `tests/test_publish_workflow.py` exercises publication mechanics only.
-
-## Recovery and rollback
-
-Keep shadow mode enabled when research, validation or human review is incomplete. Correct the evidence/brief or regenerate a new review revision; never edit an approved bundle in place. A failed push does not sync the Vault. An uncertain push requires explicit remote-SHA reconciliation, and a failed Vault sync can be retried without another push.
-
-There is no implemented switch back to the old one-shot Telegram route. Operational rollback means stopping the bot and restoring an explicitly reviewed prior application revision after a separate operator decision. Old-route output must be labeled unverified; rollback does not waive review or publication approval.
-
-## Privacy
-
-`.env` and local review artifacts are ignored. Source text is untrusted input; model calls use the versioned runtime policy, public source snapshots and permitted user context. Local Vault contents must not be promoted to public experience claims.
+```text
+.agents/skills/blog-workflow/
+  SKILL.md                        # Session 1 Orchestrator 플레이북
+  references/
+    scout-prompt.md               # Session 2 Topic Scout 프롬프트 계약
+    writer-prompt.md              # Sessions 3–5 Research & Draft Writer 프롬프트 계약
+    validator-prompt.md           # Session 6 Independent Validator 프롬프트 계약
+docs/
+  architecture.md                 # 6-세션 클라우드 아키텍처 및 상태 전이
+  cloud-automation-setup.md       # Obsidian Git + Remote Agent + Cron + Branch Protection 가이드
+src/
+  collector/                      # GeekNews, GitHub, HN, Reddit, Hugging Face, arXiv 수집기
+  research/                       # 원문 스냅샷 수집, 섹션 추출, SHA-256 패킷 생성
+  editorial/                      # policy.md (v1.2), 근거 모델, 정적/그라운딩/누출 검증기
+  ...                             # 클라우드 컨텍스트·포스트 준비·히스토리 기록 모듈
+state/
+  cloud_history.json              # 일일 실행 이력 및 중복 방지 원장
+main.py                           # 6개 결정적 CLI 서브커맨드 진입점
+tests/                            # 오프라인 fixture 기반 pytest 테스트 스위트
+```

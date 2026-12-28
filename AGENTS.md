@@ -1,28 +1,54 @@
 # Maintenance instructions
 
-## Editorial policy and drafting
+## Editorial policy and runtime authority
 
-The running pipeline reads `src/editorial/policy.md` through `load_policy()`.
-This file is maintainer guidance and must never stand in for runtime prompt rules.
-When editorial requirements change, update the versioned runtime policy and the
-focused drafting/claim-validation tests together. Keep draft and revision prompts
-on that loaded policy; preserve packet references, claim kinds and uncertainty.
+The runtime editorial rules live in `src/editorial/policy.md` (`policy_version: 1.2`)
+and are loaded through `load_policy()`. This `AGENTS.md` is maintainer guidance
+only and must never stand in for runtime prompt rules. When editorial
+requirements change, update `src/editorial/policy.md`, the subagent prompt
+templates under `.agents/skills/blog-workflow/references/`, and the focused
+validation/CLI tests together.
 
-Keep failures visible as NEEDS_RESEARCH or NEEDS_REVISION. Never replace an outage
-with article prose. Direct experience requires an explicitly supplied inspectable
-run log; Vault interests or model prose cannot provide it. Author-reported results
-must retain attribution and their reported comparison conditions.
+## Cloud-native 6-session workflow
 
-Use offline fixtures and temporary paths for verification. Drafting writes only
-local review artifacts. Blog/Vault writes and publication require approval of a
-specific reviewed draft; never trigger Vault incremental indexing automatically.
+Operational runs execute on Google Antigravity Cloud Automations (Remote Agents)
+using `.agents/skills/blog-workflow/SKILL.md` as the Orchestrator playbook:
 
-## Natural-language workflow
+- **6 sessions, all on `Gemini Neon (High)`**:
+  1. Orchestrator (entry conversation & mobile review thread)
+  2. Topic Scout (`references/scout-prompt.md`)
+  3–5. 3 Parallel Research & Draft Writers (`references/writer-prompt.md`)
+  6. Independent Validator (`references/validator-prompt.md`)
+- **Deterministic CLI (`main.py`)**: `context`, `collect`, `snapshot`,
+  `validate`, `prepare-post`, and `history-record`. No Telegram bot, no local
+  Qdrant service, and no external Gemini/OpenAI API keys are required at runtime.
 
-Use `.agents/skills/blog-workflow/SKILL.md` and `docs/natural-language-workflow.md`
-for natural-language run operations. Vault topic requests default to `main.py
-briefing`; retain the durable run ID and use status/resume for continuation.
-Approval requires the user to see the entire current review and explicitly approve
-its exact ID/hash. One-post trial scope never changes global shadow/cutover settings.
-Evaluation separates routine operator actions, editorial/recovery interventions
-and system failures; absent SDK measurements and human scores remain unknown.
+## Evidence integrity and failure visibility
+
+- Keep failures visible as `NEEDS_RESEARCH` or `NEEDS_REVISION`. Never replace
+  missing sources, fetch errors, or validation failures with fallback article prose.
+- Direct first-person experience requires an explicitly attached inspectable
+  `run_log`; Vault notes, GitHub activity, or model prose cannot provide it.
+- Author-reported metrics must retain original attribution and reported
+  `value`/`unit`, `target`, `baseline`, and `conditions` from the same study.
+- Semantic paraphrase verdicts (`verdicts.json`) must come exclusively from the
+  independent Validator session and pass deterministic hash binding in `validate`.
+  Never accept writer-supplied grounding verdicts.
+
+## Read-only Vault and Draft PR approval boundary
+
+- The mounted private Obsidian Vault repository is **strictly read-only**:
+  never edit, create files, commit, push, or trigger Vault indexing. Never leak
+  private Vault notes, file paths, or personal project details into drafts or PRs.
+- Scheduled cloud runs may only push `draft/YYYY-MM-DD-<slug>` and open a
+  GitHub **Draft PR** on the blog repository, plus record run history in
+  `state/cloud_history.json` in this repository.
+- Marking a PR ready and merging (`gh pr ready`, `gh pr merge`) requires
+  explicit user approval of the reviewed draft in the Orchestrator conversation
+  (or direct merge by the user in GitHub). Never push directly to `main`.
+
+## Offline verification
+
+Run `python -m pytest -q` using offline fixtures and temporary directories only.
+Automated tests and local checks must never write to live blog or Vault
+repositories or push branches to remote origins.
