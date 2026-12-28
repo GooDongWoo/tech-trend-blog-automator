@@ -32,7 +32,7 @@ from src.editorial.models import (
     canonical_topic_url,
 )
 from src.research.fetch import fetch_source
-from src.research.packet import build_packet
+from src.research.packet import build_packet, select_proposed_evidence
 
 
 def _default_history_path() -> Path:
@@ -211,6 +211,39 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _cmd_select_evidence(args: argparse.Namespace) -> int:
+    """Use the existing literal grounded selector without deleting the full packet."""
+    bundle = args.bundle
+    packet_path = bundle / "packet.json"
+    full_path = bundle / "packet.full.json"
+    if full_path.exists():
+        raise ValueError("evidence already selected; create a fresh snapshot bundle for another attempt")
+    if (bundle / "draft.json").exists() or (bundle / "verdicts.json").exists():
+        raise ValueError("select evidence before drafting or independent review")
+    raw = packet_path.read_bytes()
+    packet = ResearchPacket.model_validate_json(raw)
+    proposals = json.loads(args.proposals.read_text(encoding="utf-8"))
+    if any(claim.status == "disputed" for claim in packet.claims):
+        raise ValueError("cannot select away disputed source claims")
+    try:
+        selected = select_proposed_evidence(packet, proposals)
+    except StopIteration as error:
+        raise ValueError("proposed evidence source not found") from error
+    brief = build_brief(selected, UserContext())
+    if isinstance(brief, ResearchBlocked):
+        _emit({"success": False, "status": "NEEDS_RESEARCH", "reasons": list(brief.reasons)})
+        return 1
+    # The full exact snapshot packet remains available for independent audit.
+    with full_path.open("xb") as handle:
+        handle.write(raw)
+    packet_path.write_text(selected.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    (bundle / "packet.md").write_text(_render_packet_markdown(selected), encoding="utf-8")
+    _emit({"success": True, "status": "OK", "brief_ready": True,
+           "claim_count": len(selected.claims), "full_claim_count": len(packet.claims),
+           "full_packet_path": str(full_path), "packet_path": str(packet_path)})
+    return 0
+
 def _cmd_validate(args: argparse.Namespace) -> int:
     vault_path = args.vault if args.vault is not None else settings.obsidian_vault_path
     with redirect_stdout(sys.stderr):
@@ -292,6 +325,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_snapshot.add_argument("--out", type=Path, required=True)
     p_snapshot.add_argument("--extra-url", action="append", default=[])
 
+    p_select = subparsers.add_parser("select-evidence", help="Select exact located claims while retaining full packet")
+    p_select.add_argument("--bundle", type=Path, required=True)
+    p_select.add_argument("--proposals", type=Path, required=True)
+
     p_validate = subparsers.add_parser("validate", help="Validate draft bundle against policy")
     p_validate.add_argument("--bundle", type=Path, required=True)
     p_validate.add_argument("--vault", type=Path, default=None)
@@ -349,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_collect(args)
         if args.command == "snapshot":
             return _cmd_snapshot(args)
+        if args.command == "select-evidence":
+            return _cmd_select_evidence(args)
         if args.command == "validate":
             return _cmd_validate(args)
         if args.command == "prepare-post":

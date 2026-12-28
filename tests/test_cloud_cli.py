@@ -873,3 +873,39 @@ def test_privacy_guard_blocks_verbatim_private_content_without_echoing(tmp_path)
     assert any(m["kind"] == "private_text" for m in matches)
     assert private not in json.dumps(matches, ensure_ascii=False)
     assert any(m["kind"] == "private_filename" for m in check_private_vault_leakage("private-plan.md", vault))
+
+
+def test_evidence_selection_preserves_full_packet_and_literal_bindings(tmp_path, capsys):
+    packet = _make_valid_packet()
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    full = packet.model_dump_json(indent=2)
+    (bundle / "packet.json").write_text(full)
+    proposals = tmp_path / "proposals.json"
+    proposals.write_text(json.dumps({"claims": [
+        {"url": c.source_refs[0].url, "location": c.source_refs[0].location, "text": c.text}
+        for c in packet.claims], "gaps": ["No additional numerical results used"]}))
+    code, report = _run_cli(capsys, ["select-evidence", "--bundle", str(bundle), "--proposals", str(proposals)])
+    assert code == 0 and report["brief_ready"]
+    assert (bundle / "packet.full.json").read_text() == full
+    selected = ResearchPacket.model_validate_json((bundle / "packet.json").read_text())
+    assert selected.sources == packet.sources
+    assert "evidence_selection_omits_unselected_spans" in selected.gaps
+    assert [c.text for c in selected.claims] == [c.text for c in packet.claims]
+
+
+def test_evidence_selection_rejects_unlocated_claims(tmp_path, capsys):
+    packet = _make_valid_packet()
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    full = packet.model_dump_json(indent=2)
+    (bundle / "packet.json").write_text(full)
+    proposals = tmp_path / "proposals.json"
+    c = packet.claims[0]
+    proposals.write_text(json.dumps({"claims": [
+        {"url": c.source_refs[0].url, "location": c.source_refs[0].location, "text": "fabricated fact"}],
+        "gaps": []}))
+    code, report = _run_cli(capsys, ["select-evidence", "--bundle", str(bundle), "--proposals", str(proposals)])
+    assert code == 1 and not report["success"]
+    assert (bundle / "packet.json").read_text() == full
+    assert not (bundle / "packet.full.json").exists()
