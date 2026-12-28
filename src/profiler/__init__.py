@@ -1,3 +1,3 @@
-from .interest_profiler import InterestProfiler, UserProfile
+from .daily_scanner import DailyScanner
 
-__all__ = ["InterestProfiler", "UserProfile"]
+__all__ = ["DailyScanner"]

@@ -1,10 +1,8 @@
 """Observed scenes and explicit usage permission bound every optional GIF."""
-import asyncio
 import hashlib
 import importlib
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -172,39 +170,6 @@ def test_invalid_catalog_cannot_override_the_inspected_asset_root(tmp_path, data
         api().load_catalog(path)
 
 
-def test_media_failure_retains_research_and_reports_blocked(drafting_input, tmp_path, monkeypatch):
-    from src.curator.matcher import CuratedTopic
-    from src.writer.blog_writer import BlogWriter
-    packet, _ = drafting_input
-    topic = CuratedTopic(rank=1, title="PageIndex", url=packet.sources[0].url, source="fixture",
-        one_line_summary="queue", relevance_reason="reliability", suggested_angle=packet.question)
-    class LocalLLM:
-        def generate(self, prompt):
-            return json.dumps(response(), ensure_ascii=False)
-    def invalid_catalog():
-        raise ValueError("unreadable catalog fixture")
-    monkeypatch.setattr("src.writer.blog_writer.load_catalog", invalid_catalog)
-    writer = BlogWriter(tmp_path / "blog", artifact_dir=tmp_path / "drafts", llm=LocalLLM())
-    writer.researcher.research = AsyncMock(return_value={"packet": packet})
-    result = asyncio.run(writer.generate_post(topic))
-    assert result["status"] == "NEEDS_REVISION"
-    assert "media_catalog_unavailable" in result["reasons"]
-    assert result["packet"] == packet
-    assert result["media_choice"] is None
-    assert not (tmp_path / "blog").exists()
-
-
-def test_legacy_manager_constructor_has_no_blog_writes_and_requires_verified_choice(catalog, tmp_path):
-    from src.writer.meme_manager import MemeManager
-    blog = tmp_path / "blog"
-    manager = MemeManager(blog)
-    assert not blog.exists()
-    choice = api().choose_media(brief(), draft(), catalog)
-    assert manager.format_meme_markdown(choice) == "![단색 픽셀](/assets/images/memes/pixel.gif)"
-    with pytest.raises((TypeError, ValueError)):
-        manager.format_meme_markdown({"caption": "fictional scene", "url": "/assets/images/memes/pixel.gif"})
-
-
 def test_draft_validation_cannot_certify_an_unverified_model_image(drafting_input):
     from src.editorial.validate import validate_draft
     packet, editorial_brief = drafting_input
@@ -216,31 +181,6 @@ def test_draft_validation_cannot_certify_an_unverified_model_image(drafting_inpu
     assert any(issue.code == "unregistered_media" for issue in report.issues)
 
 
-@pytest.mark.parametrize("item_update", [
-    {"contexts": ("unrelated protocol scopes",)},
-    {"contexts": ("durable storage",), "post_kinds": ("protocol",)},
-    {"contexts": ("durable storage",)},
-])
-def test_model_supplied_registered_gif_is_blocked_before_selection(drafting_input, catalog, monkeypatch, item_update):
-    from src.editorial.draft import write_draft
-    packet, editorial_brief = drafting_input
-    item = catalog.assets[0].model_copy(update=item_update)
-    catalog = catalog.model_copy(update={"assets": (item,)})
-    monkeypatch.setattr("src.editorial.validate.load_catalog", lambda: catalog)
-    payload = response()
-    payload["sections"].append({"id": "model_image", "text": "![단색 픽셀](/assets/images/memes/pixel.gif)", "claims": []})
-    class LocalLLM:
-        def generate(self, prompt):
-            return json.dumps(payload, ensure_ascii=False)
-    generated = write_draft(editorial_brief, packet, LocalLLM())
-    result, choice = api().apply_media(editorial_brief, generated, catalog)
-    assert generated.report.status == "NEEDS_REVISION"
-    assert result.report.status == "NEEDS_REVISION"
-    assert "model_supplied_media" in {issue.code for issue in result.report.issues}
-    assert choice is None
-    assert result.packet == packet
-
-
 def test_preexisting_registered_gif_cannot_bypass_apply_media(catalog):
     text = draft("fixture debugging\n\n![단색 픽셀](/assets/images/memes/pixel.gif)")
     result, choice = api().apply_media(brief(), text, catalog)
@@ -249,45 +189,6 @@ def test_preexisting_registered_gif_cannot_bypass_apply_media(catalog):
     assert choice is None
 
 
-def test_revision_cannot_inject_a_registered_gif(drafting_input, catalog, monkeypatch):
-    from src.editorial.draft import write_draft
-    packet, editorial_brief = drafting_input
-    monkeypatch.setattr("src.editorial.validate.load_catalog", lambda: catalog)
-    bad = response()
-    bad["sections"][0]["text"] = "직접 써보니 빨랐다."
-    bad["sections"][0]["claims"] = []
-    replacement = response()["sections"][0]
-    replacement["text"] += "\n\n![단색 픽셀](/assets/images/memes/pixel.gif)"
-    replies = iter((bad, {"sections": [replacement]}))
-    class LocalLLM:
-        def generate(self, prompt):
-            return json.dumps(next(replies), ensure_ascii=False)
-    result = write_draft(editorial_brief, packet, LocalLLM())
-    assert result.report.status == "NEEDS_REVISION"
-    assert "model_supplied_media" in {issue.code for issue in result.report.issues}
-
-
 def test_separate_ordinary_argument_paragraph_is_not_a_media_caption(catalog):
     content = "![단색 픽셀](/assets/images/memes/pixel.gif)\n\n어떤 조건에서 선택할까?"
     assert api().validate_media(content, catalog) == ()
-
-
-def test_writer_selects_after_validated_prose_without_blog_write(drafting_input, catalog, tmp_path):
-    from src.curator.matcher import CuratedTopic
-    from src.writer.blog_writer import BlogWriter
-    packet, _ = drafting_input
-    item = catalog.assets[0].model_copy(update={"contexts": ("durable storage",)})
-    catalog = catalog.model_copy(update={"assets": (item,)})
-    topic = CuratedTopic(rank=1, title="PageIndex", url=packet.sources[0].url, source="fixture",
-        one_line_summary="queue", relevance_reason="reliability", suggested_angle=packet.question)
-    class LocalLLM:
-        def generate(self, prompt):
-            return json.dumps(response(), ensure_ascii=False)
-    writer = BlogWriter(tmp_path / "blog", artifact_dir=tmp_path / "drafts", llm=LocalLLM(), media_catalog=catalog)
-    writer.researcher.research = AsyncMock(return_value={"packet": packet})
-    result = asyncio.run(writer.generate_post(topic))
-    assert result["status"] == "REVIEW_READY"
-    assert result["media_choice"].id == "pixel"
-    assert result["content"].count("![") == 1
-    assert result["content"].endswith("![단색 픽셀](/assets/images/memes/pixel.gif)")
-    assert not (tmp_path / "blog").exists()

@@ -9,7 +9,7 @@ from src.editorial.models import SourceRecord, UserContext
 
 def validate(payload, drafting_input):
     try:
-        draft = importlib.import_module("src.editorial.draft").DraftText.model_validate(payload)
+        draft = importlib.import_module("src.editorial.models").DraftText.model_validate(payload)
         validator = importlib.import_module("src.editorial.validate").validate_draft
     except ModuleNotFoundError:
         pytest.fail("Unit 4 claim validator is missing")

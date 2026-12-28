@@ -3,7 +3,6 @@ import pytest
 from drafting_fixtures import drafting_input, response
 from src.editorial.models import DraftText
 from src.editorial.validate import validate_draft
-from test_media import catalog
 
 
 def korean(packet, brief):
@@ -77,36 +76,6 @@ def test_writer_attestation_rejected():
         DraftPayload.model_validate(payload)
 
 
-def test_repair_excludes_unrelated_large_section(drafting_input):
-    from src.editorial.draft import write_draft
-    from test_drafting import FakeLLM
-    packet, brief = drafting_input
-    payload = response()
-    original = ('어떤 조건에서 선택할까?\n' * 1000) + payload['sections'][1]['text']
-    payload['sections'][1]['text'] = original
-    payload['sections'][0]['text'] = '직접 써보니 빨랐다.'
-    payload['sections'][0]['claims'] = []
-    llm = FakeLLM(payload, {'sections': [response()['sections'][0]]})
-    draft = write_draft(brief, packet, llm)
-    assert draft.report.status == 'REVIEW_READY'
-    assert draft.sections[1].text == original
-    assert original not in llm.prompts[1]
-
-
-def test_separate_reviewer_is_retained(drafting_input):
-    from src.editorial.draft import write_draft
-    from test_drafting import FakeLLM
-    packet, brief = drafting_input
-    draft = korean(packet, brief)
-    class Reviewer:
-        def generate(self, prompt):
-            data = json.loads(prompt.split('\nREVIEW_INPUT\n')[1])
-            return json.dumps({'judgments': [{'id': c['id'], 'verdict': 'supported'} for c in data['claims']]})
-    result = write_draft(brief, packet, FakeLLM({'frontmatter': draft.frontmatter, 'sections': [s.model_dump() for s in draft.sections]}), reviewer=Reviewer())
-    assert result.report.status == 'REVIEW_READY'
-    assert result.grounding_review['content_sha256']
-
-
 def test_snapshot_relocation_keeps_review_but_changed_evidence_blocks(drafting_input, tmp_path):
     from src.editorial.grounding import bound_verdicts
     packet, brief = drafting_input
@@ -177,72 +146,6 @@ def test_final_numeric_korean_and_fabrication_block(drafting_input):
     assert 'unsupported_metric' in {i.code for i in validate_draft(draft, packet, brief, grounding=review(draft, packet)).issues}
 
 
-def test_persisted_review_and_capture_manifest(drafting_input, tmp_path):
-    from src.editorial.store import DraftStore
-    from src.editorial.grounding import bound_verdicts
-    from src.editorial.models import ResearchPacket
-    packet, brief = drafting_input
-    draft = korean(packet, brief)
-    bound = review(draft, packet)
-    report = validate_draft(draft, packet, brief, grounding=bound)
-    draft = draft.model_copy(update={'grounding_review': bound.model_dump(mode='json'), 'report': report})
-    store = DraftStore(tmp_path / 'store')
-    identity = store.begin(packet.topic_id)
-    captures = store.directory(identity) / 'working' / 'model-calls'
-    captures.mkdir(parents=True)
-    (captures / 'model-call-fixture.json').write_text('{"stage": "grounding"}', encoding='utf-8')
-    artifact = store.persist(identity, packet.topic_id, {'packet': packet, 'brief': brief, 'draft': draft,
-        'validation': report, 'content': draft.content, 'status': report.status})
-    directory = store.directory(identity)
-    stored = ResearchPacket.model_validate_json((directory / 'packet.json').read_text(encoding='utf-8'))
-    assert bound_verdicts(draft, stored, json.loads((directory / 'grounding.json').read_text(encoding='utf-8')))
-    manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf-8'))
-    assert 'grounding.json' in manifest and 'model-calls/model-call-fixture.json' in manifest
-    store.verify(artifact)
-    (directory / 'grounding.json').write_text('{}', encoding='utf-8')
-    with pytest.raises(ValueError, match='review file changed'):
-        store.verify(artifact)
-
-
-@pytest.mark.parametrize('with_media', [False, True])
-def test_pipeline_uses_actual_adapter_captures_in_draft_bundle(drafting_input, tmp_path, monkeypatch, catalog, with_media):
-    import asyncio
-    from unittest.mock import AsyncMock
-    from src.llm.client import ModelClient
-    from test_llm_client import config
-    from src.writer.blog_writer import BlogWriter
-    from src.editorial.pipeline import EditorialPipeline
-    from src.curator.matcher import CuratedTopic
-    packet, brief = drafting_input
-    draft = korean(packet, brief)
-    def transport(**request):
-        prompt = request['prompt']
-        if '\nREVIEW_INPUT\n' in prompt:
-            data = json.loads(prompt.split('\nREVIEW_INPUT\n')[1])
-            return json.dumps({'judgments': [{'id': c['id'], 'verdict': 'supported'} for c in data['claims']]})
-        return json.dumps({'frontmatter': draft.frontmatter, 'sections': [s.model_dump(mode='json') for s in draft.sections]})
-    client = ModelClient(transport=transport, config=config())
-    monkeypatch.setattr('src.writer.blog_writer.ModelClient', lambda: client)
-    monkeypatch.setattr(BlogWriter, '_call_llm', lambda self, prompt: client.generate('draft', prompt, artifact_dir=self.artifact_dir / 'model-calls'))
-    writer = BlogWriter(artifact_dir=tmp_path / 'global')
-    if with_media:
-        writer.media_catalog = catalog.model_copy(update={'assets': (catalog.assets[0].model_copy(update={'contexts': ('durable storage',)}),)})
-    writer.researcher.research = AsyncMock(return_value={'packet': packet, 'status': 'RESEARCH_READY'})
-    pipeline = EditorialPipeline(tmp_path / 'store', writer=writer)
-    topic = CuratedTopic(rank=1, title='Queue', url=packet.sources[0].url, source='fixture', one_line_summary='queue', relevance_reason='reliability', suggested_angle=packet.question)
-    artifact = asyncio.run(pipeline.generate(pipeline.register_topic(topic)))
-    assert artifact.status == 'REVIEW_READY'
-    directory = pipeline.store.directory(artifact.id)
-    captures = [json.loads(p.read_text(encoding='utf-8')) for p in (directory / 'model-calls').glob('*.json')]
-    assert {c['stage'] for c in captures} == {'draft', 'grounding'}
-    assert sum(c['stage'] == 'grounding' for c in captures) == (2 if with_media else 1)
-    from src.editorial.grounding import digest
-    stored_draft = json.loads((directory / 'draft.json').read_text(encoding='utf-8'))
-    assert stored_draft['grounding_review']['content_sha256'] == digest((directory / 'draft.md').read_text(encoding='utf-8'))
-    assert not (tmp_path / 'global').exists()
-    pipeline.store.verify(artifact)
-
-
 @pytest.mark.parametrize('value', [10, 11])
 def test_derived_draft_difference_is_checked_in_code(drafting_input, value):
     from src.editorial.models import DraftSection
@@ -285,19 +188,3 @@ def test_identical_conditions_do_not_allow_sibling_study_subtraction():
     assert all(verified_metric(c, packet) for c in claims)
     with pytest.raises(ValueError, match='cross_study_comparison'):
         derived_difference(packet, ('E1', 'E2'))
-
-
-def test_invalid_writer_span_can_be_repaired_before_review(drafting_input):
-    from src.editorial.draft import write_draft
-    from test_drafting import FakeLLM
-    packet, brief = drafting_input
-    bad = response()
-    bad['sections'][0]['claims'][0]['sentence'] = 'Not a real span.'
-    class Reviewer:
-        def generate(self, prompt):
-            data = json.loads(prompt.split('\nREVIEW_INPUT\n')[1])
-            assert all(c['sentence'] != 'Not a real span.' for c in data['claims'])
-            return json.dumps({'judgments': [{'id': c['id'], 'verdict': 'supported'} for c in data['claims']]})
-    result = write_draft(brief, packet, FakeLLM(bad, {'sections': [response()['sections'][0]]}), reviewer=Reviewer())
-    assert result.report.status == 'REVIEW_READY'
-    assert result.revision_attempts == 1

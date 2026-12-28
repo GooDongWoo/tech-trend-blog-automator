@@ -1,4 +1,4 @@
-policy_version: 1.1
+policy_version: 1.2
 
 # Evidence-led editorial policy
 
@@ -32,6 +32,10 @@ Create a reviewable draft, with headings chosen for the actual source material.
 - Label local string searches as local_search, never as RAG evidence.
 - No live publishing, Git blog write, Vault write or indexing without specific
   reviewed-draft approval. Existing published posts are read-only examples.
+- Vault notes and recent GitHub PRs/commits are read-only topic/interest signals
+  only. Never leak private Vault paths, filenames, or personal diary prose into
+  public drafts. Automated cloud runs stop at a Draft PR and require explicit
+  human approval/merge before live publication.
 
 ## Drafting and revision contract
 

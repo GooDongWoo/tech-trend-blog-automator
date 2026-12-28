@@ -4,8 +4,7 @@ import json
 from pathlib import Path
 import re
 
-from src.curator.matcher import CuratedTopic
-from src.editorial.models import EvidenceClaim, MetricContext, ResearchBlocked, ResearchPacket, SourceRecord, SourceRef, canonical_topic_url, stable_topic_id
+from src.editorial.models import CuratedTopic, EvidenceClaim, MetricContext, ResearchBlocked, ResearchPacket, SourceRecord, SourceRef, canonical_topic_url, stable_topic_id
 from src.research.extract import extract_sections, metric_scope, metric_context_sections, verify_metric_context
 
 

@@ -46,6 +46,16 @@ def stable_topic_id(url: str, source_sha256: Sha256) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+class CuratedTopic(BaseModel):
+    rank: int = Field(description="1~5 순위")
+    title: str = Field(description="주제 제목")
+    url: str = Field(description="원문 링크")
+    source: str = Field(description="출처 (GeekNews, GitHub 등)")
+    one_line_summary: str = Field(description="기술 팩트 중심의 1줄 요약")
+    relevance_reason: str = Field(description="사용자 최근 관심사/지식 깊이와의 연결고리 및 추천 이유")
+    suggested_angle: str = Field(description="유쾌하고 재밌는 블로그 글로 풀어나갈 추천 접근 각도")
+
+
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -257,7 +267,7 @@ class EditorialBrief(Contract):
     study: PaperStudy | None = None
     warnings: tuple[NonEmpty, ...] = ()
     user_context: UserContext = Field(default_factory=UserContext)
-    policy_version: NonEmpty = "1.1"
+    policy_version: NonEmpty = "1.2"
 
 
 class DraftStatus(StrEnum):
@@ -373,7 +383,7 @@ class DraftText(Contract):
     sections: tuple[DraftSection, ...] = ()
     packet: ResearchPacket | None = None
     report: ValidationReport | None = None
-    policy_version: NonEmpty = "1.1"
+    policy_version: NonEmpty = "1.2"
     revision_attempts: int = Field(default=0, ge=0, le=2)
     # Separate review record constructed by grounding.review_draft, never DraftPayload.
     grounding_review: dict | None = None

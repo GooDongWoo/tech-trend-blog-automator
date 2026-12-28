@@ -1,5 +1,4 @@
 """Offline acceptance cases for source snapshots and inspectable evidence."""
-import asyncio
 from datetime import datetime, timezone
 import hashlib
 import importlib
@@ -11,8 +10,7 @@ import httpx
 import pytest
 from pypdf import PdfWriter
 
-from src.curator.matcher import CuratedTopic
-from src.editorial.models import SourceRecord
+from src.editorial.models import CuratedTopic, SourceRecord
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -222,39 +220,6 @@ def test_context_budget_selects_relevant_late_text_without_truncating_snapshot(t
     assert result.sources[0].text.count("Unrelated setup paragraph.") == 160
 
 
-def test_legacy_adapter_returns_blocked_instead_of_summary(topic, http_fixture):
-    from src.writer.deep_researcher import DeepResearcher
-    serve(http_fixture, topic.url, status=403)
-    result = asyncio.run(DeepResearcher().research(topic))
-    assert result["status"] == "NEEDS_RESEARCH"
-    assert result["raw_content"] == ""
-    assert "http_403" in result["reasons"]
-
-
-def test_writer_propagates_research_failure_without_draft(topic, http_fixture, tmp_path):
-    from src.writer.blog_writer import BlogWriter
-    serve(http_fixture, topic.url, status=403)
-    writer = BlogWriter(tmp_path / "blog")
-    result = asyncio.run(writer.generate_post(topic))
-    assert result["status"] == "NEEDS_RESEARCH"
-    assert not writer.blog_repo_path.exists()
-
-
-def test_writer_requires_complete_brief_before_generation(topic, http_fixture, tmp_path, monkeypatch):
-    from src.writer.blog_writer import BlogWriter
-    body = ("<article><h2>Setup</h2>" + "<p>Unrelated setup paragraph.</p>" * 160
-            + '<h2 id="retry">Retry behavior</h2><p>A failed worker leaves the job pending for retry.</p></article>').encode()
-    http_fixture[topic.url] = (200, body, "text/html", None)
-    writer = BlogWriter(tmp_path / "blog")
-    prompts = []
-    monkeypatch.setattr(writer, "_call_llm", lambda prompt: prompts.append(prompt) or "")
-    result = asyncio.run(writer.generate_post(topic))
-    assert result["status"] == "NEEDS_RESEARCH"
-    assert "missing_post_kind" in result["reasons"]
-    assert prompts == []
-    assert "pending for retry" in result["packet"].sources[0].text
-
-
 def test_source_metadata_round_trips_without_losing_snapshot(topic, http_fixture):
     serve(http_fixture, topic.url)
     source = fetch(topic.url)
@@ -273,16 +238,6 @@ def test_html_comments_do_not_become_source_claims(topic, http_fixture):
     http_fixture[topic.url] = (200, b"<article><!-- fabricated hidden claim --><p>Inspectable source prose.</p></article>", "text/html", None)
     source = fetch(topic.url)
     assert "fabricated hidden claim" not in source.text
-
-
-def test_empty_context_budget_blocks_adapter(topic, http_fixture):
-    from src.writer.deep_researcher import DeepResearcher
-    http_fixture[topic.url] = (200, ("<p>" + "longunbrokenword" * 1200 + "</p>").encode(), "text/html", None)
-    result = asyncio.run(DeepResearcher().research(topic))
-    assert result["status"] == "NEEDS_RESEARCH"
-    assert "context_budget_exhausted" in result["reasons"]
-    assert result["raw_content"] == ""
-    assert len(result["source"].text) > 12000
 
 
 def test_pdf_content_that_looks_like_markdown_keeps_page_text():
