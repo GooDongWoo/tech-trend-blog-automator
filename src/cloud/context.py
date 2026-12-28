@@ -35,31 +35,36 @@ def _format_date(value: Any) -> str:
 
 
 def scan_existing_blog_posts(blog_repo: Path) -> list[dict[str, Any]]:
-    """Read `_posts/*.md` YAML frontmatter metadata from a Jekyll blog repository."""
+    """Read published/draft metadata from both Jekyll and Astro content layouts."""
     posts_dir = Path(blog_repo) / "_posts"
-    if not posts_dir.is_dir():
-        return []
+    astro_dir = Path(blog_repo) / "src" / "content" / "blog"
+    paths = list(posts_dir.glob("*.md")) + list(astro_dir.glob("*/index.md"))
 
     posts: list[dict[str, Any]] = []
-    for path in sorted(posts_dir.glob("*.md"), key=lambda p: p.name, reverse=True):
+    for path in sorted(paths, key=lambda p: p.as_posix(), reverse=True):
         try:
             content = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
         meta = _extract_frontmatter_dict(content)
-        match = _POST_FILENAME_RE.match(path.name)
+        name = path.parent.name + ".md" if path.parent.parent == astro_dir else path.name
+        match = _POST_FILENAME_RE.match(name)
         filename_date = match.group(1) if match else ""
-        slug = match.group(2) if match else path.stem
+        slug = match.group(2) if match else Path(name).stem
 
         entry: dict[str, Any] = {
             "title": str(meta.get("title") or "").strip(),
             "date": _format_date(meta.get("date")) or filename_date,
             "slug": slug,
-            "filename": path.name,
+            "filename": path.relative_to(blog_repo).as_posix() if path.parent.parent == astro_dir else path.name,
         }
         source_url = meta.get("source_url") or meta.get("original_url")
         if isinstance(source_url, str) and source_url.strip():
             entry["source_url"] = source_url.strip()
+        # Existing Astro posts may not carry source_url; evidence links are
+        # public source references and must also participate in deduplication.
+        urls = re.findall(r"\[E\d+\]\(<?(https?://[^\s)>]+)>?\)", content)
+        entry["source_urls"] = sorted(set(urls))
         posts.append(entry)
     return posts
 
@@ -81,7 +86,7 @@ def build_cloud_context(
         diagnostics.append("vault_path_missing")
     vault_summary = DailyScanner(vault).scan_summary(days=days)
 
-    if not (repo / "_posts").is_dir():
+    if not (repo / "_posts").is_dir() and not (repo / "src/content/blog").is_dir():
         diagnostics.append("blog_posts_dir_missing")
     existing_posts = scan_existing_blog_posts(repo)
 
@@ -97,6 +102,7 @@ def build_cloud_context(
         source_url = normalize_url(str(post.get("source_url") or ""))
         if source_url:
             dedup_urls.add(source_url)
+        dedup_urls.update(normalize_url(u) for u in post.get("source_urls", []) if u)
 
     return {
         "vault": vault_summary,

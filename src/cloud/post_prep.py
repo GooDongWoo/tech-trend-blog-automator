@@ -1,4 +1,4 @@
-"""Prepare validated Jekyll `_posts/` markdown files atomically with LF endings."""
+"""Prepare validated Jekyll or Astro markdown files atomically with LF endings."""
 from __future__ import annotations
 
 from datetime import date, datetime
@@ -9,7 +9,9 @@ import re
 import tempfile
 from typing import Any
 
-from src.cloud.validator import validate_cloud_bundle
+import yaml
+
+from src.cloud.validator import check_private_vault_leakage, validate_cloud_bundle
 from src.editorial.models import DraftText
 
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -114,3 +116,76 @@ def prepare_jekyll_post(
         "title": str(frontmatter["title"]),
         "date": date_str,
     }
+
+
+def prepare_astro_post(
+    bundle_dir: Path,
+    blog_repo: Path,
+    slug: str,
+    *,
+    vault_path: Path | None = None,
+) -> dict[str, Any]:
+    """Convert only validated metadata, preserve body, and stage a hidden Astro draft."""
+    validate_slug(slug)
+    bundle = Path(bundle_dir)
+    report = validate_cloud_bundle(bundle, vault_path=vault_path)
+    if not report.get("passed") or report.get("status") != "PASS" or report.get("privacy_issues"):
+        raise PostPrepError(f"bundle failed validation ({report.get('status')})", validation=report)
+
+    meta = report.get("frontmatter")
+    if not isinstance(meta, dict):
+        raise PostPrepError("validated bundle missing parsed frontmatter")
+    date_str = _extract_iso_date(meta)
+    root = Path(blog_repo).resolve()
+    base = root / "src" / "content" / "blog"
+    if not base.is_dir() or not base.resolve().is_relative_to(root):
+        raise PostPrepError("Astro blog directory missing or unsafe")
+    target = base / f"{date_str}-{slug}" / "index.md"
+    if not target.resolve().is_relative_to(base.resolve()) or target.parent.is_symlink() or target.is_symlink():
+        raise PostPrepError("target post path escapes Astro blog directory")
+    if vault_path is not None and target.resolve().is_relative_to(Path(vault_path).resolve()):
+        raise PostPrepError("refusing to write inside Vault")
+    if target.exists():
+        raise PostPrepError("Astro draft already exists; use a fresh staging checkout for revisions")
+
+    draft = DraftText.model_validate_json((bundle / "draft.json").read_text(encoding="utf-8"))
+    # Summary is a neutral deterministic label, not a new unreviewed claim.
+    astro_meta = {
+        "title": str(meta["title"]),
+        "summary": str(meta["title"]) + " — 기술 분석",
+        "date": date_str,
+        "tags": list(meta.get("tags", [])),
+        "draft": True,
+    }
+    header = yaml.safe_dump(astro_meta, allow_unicode=True, sort_keys=False).rstrip()
+    # Preserve the exact validated Markdown body, not a second LLM rendition.
+    body = draft.content[len(draft.frontmatter):]
+    if not draft.content.startswith(draft.frontmatter):
+        raise PostPrepError("draft rendering does not start with validated frontmatter")
+    output = "---\n" + header + "\n---" + body
+    if check_private_vault_leakage(output, vault_path):
+        raise PostPrepError("transformed Astro post failed privacy check")
+    raw = _atomic_write_lf(target, output)
+    return {
+        "success": True, "post_path": str(target),
+        "relative_path": target.relative_to(root).as_posix(),
+        "sha256": hashlib.sha256(raw).hexdigest(), "title": str(meta["title"]),
+        "date": date_str, "format": "astro", "draft": True,
+    }
+
+
+def prepare_post(bundle_dir: Path, blog_repo: Path, slug: str, *,
+                 vault_path: Path | None = None, post_format: str = "auto") -> dict[str, Any]:
+    """Select the renderer; existing Jekyll-only workflows remain compatible."""
+    root = Path(blog_repo)
+    if post_format == "auto":
+        astro = (root / "src" / "content" / "blog").is_dir()
+        jekyll = (root / "_posts").is_dir()
+        if astro and jekyll:
+            raise PostPrepError("ambiguous blog layout: explicitly select --format")
+        post_format = "astro" if astro else "jekyll"
+    if post_format == "astro":
+        return prepare_astro_post(bundle_dir, root, slug, vault_path=vault_path)
+    if post_format == "jekyll":
+        return prepare_jekyll_post(bundle_dir, root, slug, vault_path=vault_path)
+    raise PostPrepError("unknown blog format")

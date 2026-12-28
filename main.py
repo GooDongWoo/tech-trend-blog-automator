@@ -20,7 +20,7 @@ if sys.platform == "win32":
 from config import settings
 from src.cloud.context import build_cloud_context, scan_existing_blog_posts
 from src.cloud.history import known_entries, load_history, normalize_url, record_run
-from src.cloud.post_prep import PostPrepError, prepare_jekyll_post
+from src.cloud.post_prep import PostPrepError, prepare_post
 from src.cloud.validator import validate_cloud_bundle
 from src.collector.orchestrator import TrendOrchestrator
 from src.editorial.brief import build_brief
@@ -118,6 +118,7 @@ def _cmd_collect(args: argparse.Namespace) -> int:
             src_url = normalize_url(str(post.get("source_url") or ""))
             if src_url:
                 dedup_urls.add(src_url)
+            dedup_urls.update(normalize_url(u) for u in post.get("source_urls", []) if u)
 
     kept: list[dict[str, Any]] = []
     filtered: list[dict[str, Any]] = []
@@ -221,11 +222,12 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 def _cmd_prepare_post(args: argparse.Namespace) -> int:
     vault_path = args.vault if args.vault is not None else settings.obsidian_vault_path
     with redirect_stdout(sys.stderr):
-        result = prepare_jekyll_post(
+        result = prepare_post(
             args.bundle,
             args.blog_repo,
             args.slug,
             vault_path=vault_path,
+            post_format=args.format,
         )
     _emit(result)
     return 0
@@ -294,11 +296,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_validate.add_argument("--bundle", type=Path, required=True)
     p_validate.add_argument("--vault", type=Path, default=None)
 
-    p_prepare = subparsers.add_parser("prepare-post", help="Write validated Jekyll post")
+    p_prepare = subparsers.add_parser("prepare-post", help="Write validated Jekyll or Astro post")
     p_prepare.add_argument("--bundle", type=Path, required=True)
     p_prepare.add_argument("--blog-repo", type=Path, required=True)
     p_prepare.add_argument("--slug", required=True)
     p_prepare.add_argument("--vault", type=Path, default=None)
+    p_prepare.add_argument("--format", choices=("auto", "astro", "jekyll"), default="auto")
 
     p_hist = subparsers.add_parser("history-record", help="Record a cloud run in history JSON")
     p_hist.add_argument("--history", type=Path, default=None)

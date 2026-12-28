@@ -793,3 +793,83 @@ def test_history_record_cli_atomic_append_and_reload(tmp_path: Path, capsys):
     )
     assert code3 == 1
     assert data3["success"] is False
+
+
+def test_astro_prepare_preserves_body_and_hides_draft(tmp_path, capsys):
+    import yaml
+    from src.editorial.models import DraftText
+    bundle = _write_bundle(tmp_path / "bundle", _make_valid_packet(), _make_valid_draft_dict())
+    blog = tmp_path / "blog"
+    (blog / "src/content/blog").mkdir(parents=True)
+    code, data = _run_cli(capsys, ["prepare-post", "--bundle", str(bundle),
+        "--blog-repo", str(blog), "--slug", "queue-decision"])
+    assert code == 0
+    assert data["relative_path"] == "src/content/blog/2026-10-07-queue-decision/index.md"
+    output = Path(data["post_path"]).read_text()
+    _, header, body = output.split("---", 2)
+    meta = yaml.safe_load(header)
+    assert set(meta) == {"title", "summary", "date", "tags", "draft"}
+    assert meta["title"] == "PageIndex 채택 조건"
+    assert meta["date"] == "2026-10-07"
+    assert meta["draft"] is True
+    draft = DraftText.model_validate_json((bundle / "draft.json").read_text())
+    assert body.rstrip() == draft.content[len(draft.frontmatter):].rstrip()
+    assert not (blog / "_posts").exists()
+    # Repeated staging cannot overwrite an existing draft.
+    code, data = _run_cli(capsys, ["prepare-post", "--bundle", str(bundle),
+        "--blog-repo", str(blog), "--slug", "queue-decision", "--format", "astro"])
+    assert code == 1 and "already exists" in data["error"]
+    assert Path(blog / "src/content/blog/2026-10-07-queue-decision/index.md").read_text() == output
+
+
+def test_astro_prepare_fail_closed_and_reject_escape(tmp_path, capsys):
+    draft = _make_valid_draft_dict()
+    draft["sections"][0]["text"] += "\n\n직접 배포해 보니 완벽했다."
+    bundle = _write_bundle(tmp_path / "bundle", _make_valid_packet(), draft)
+    blog = tmp_path / "blog"
+    (blog / "src/content/blog").mkdir(parents=True)
+    code, data = _run_cli(capsys, ["prepare-post", "--bundle", str(bundle),
+        "--blog-repo", str(blog), "--slug", "queue-decision", "--format", "astro"])
+    assert code == 1 and data["validation"]["passed"] is False
+    assert not list((blog / "src/content/blog").iterdir())
+    good = _write_bundle(tmp_path / "good", _make_valid_packet(), _make_valid_draft_dict())
+    external = tmp_path / "outside"
+    external.mkdir()
+    (blog / "src/content/blog/2026-10-07-queue-decision").symlink_to(external, target_is_directory=True)
+    code, data = _run_cli(capsys, ["prepare-post", "--bundle", str(good),
+        "--blog-repo", str(blog), "--slug", "queue-decision", "--format", "astro"])
+    assert code == 1 and "escapes" in data["error"]
+    assert not list(external.iterdir())
+
+
+def test_astro_context_and_collect_dedup_cited_source(tmp_path, monkeypatch, capsys):
+    post = tmp_path / "blog/src/content/blog/2026-10-01-already-reviewed/index.md"
+    post.parent.mkdir(parents=True)
+    post.write_text("---\ntitle: 기존 기술 분석\nsummary: 분석\ndate: '2026-10-01'\ntags: [AI]\ndraft: false\n---\n\n[E1](https://example.com/primary/)\n", encoding="utf-8")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    history = tmp_path / "history.json"
+    history.write_text('{"schema_version": 1, "runs": []}')
+    args = ["--blog-repo", str(tmp_path / "blog"), "--history", str(history)]
+    code, data = _run_cli(capsys, ["context", *args, "--vault", str(vault)])
+    assert code == 0 and data["diagnostics"] == []
+    assert data["existing_posts"][0]["slug"] == "already-reviewed"
+    assert "https://example.com/primary" in data["dedup_urls"]
+    async def fake(self, limit_per_source=10):
+        return [TrendItem(title="Different", url="https://example.com/primary", source="x"),
+                TrendItem(title="New", url="https://example.com/new", source="x")]
+    monkeypatch.setattr(cli_main.TrendOrchestrator, "collect_all", fake)
+    code, data = _run_cli(capsys, ["collect", *args])
+    assert code == 0 and data["collected_count"] == 1
+    assert data["filtered_count"] == 1
+
+
+def test_privacy_guard_blocks_verbatim_private_content_without_echoing(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    private = "이 문장은 공개해서는 안 되는 개인 프로젝트의 구체적인 상황을 기술하고 있는 비공개 문장입니다."
+    (vault / "private-plan.md").write_text(private, encoding="utf-8")
+    matches = check_private_vault_leakage("초안: " + private, vault)
+    assert any(m["kind"] == "private_text" for m in matches)
+    assert private not in json.dumps(matches, ensure_ascii=False)
+    assert any(m["kind"] == "private_filename" for m in check_private_vault_leakage("private-plan.md", vault))

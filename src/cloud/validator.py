@@ -63,6 +63,27 @@ def check_private_vault_leakage(text: str, vault_path: Path | None = None) -> li
         for match in pattern.finditer(text):
             record(kind, match.group(0), f"Public draft contains private Obsidian marker ({kind})")
 
+    # A second, conservative exact-content guard for the supplied read-only snapshot.
+    # Do not store/expose the matching private text or filenames in findings.
+    if vault_path is not None and vault_path.is_dir():
+        normalized_text = " ".join(text.casefold().split())
+        for path in vault_path.rglob("*.md"):
+            if path.is_symlink() or any(part.startswith(".") for part in path.relative_to(vault_path).parts):
+                continue
+            try:
+                if path.stat().st_size > 1_000_000:
+                    continue
+                private = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if path.name.casefold() in normalized_text and len(path.name) >= 8:
+                record("private_filename", "[redacted]", "Public draft matches a private note filename")
+            for line in private.splitlines():
+                phrase = " ".join(line.casefold().split())
+                if len(phrase) >= 40 and not phrase.startswith(("https://", "http://", "!", "```")) and phrase in normalized_text:
+                    record("private_text", "[redacted]", "Public draft contains a verbatim private note passage")
+                    break
+
     return findings
 
 
