@@ -1,4 +1,38 @@
 {
   "schema_version": 1,
-  "runs": []
+  "runs": [
+    {
+      "date": "2026-12-29",
+      "title": "Warp 작동 원리",
+      "url": "https://github.com/NVIDIA/warp",
+      "slug": "nvidia-warp-simulation",
+      "status": "draft_pr",
+      "recorded_at": "2026-12-28T17:33:26.842599+00:00",
+      "pr_url": "https://github.com/GooDongWoo/GooDongWoo.github.io/pull/2",
+      "pr_number": 2,
+      "candidates": [
+        {
+          "rank": 1,
+          "slug_hint": "fastapi-mcp-integration",
+          "title": "FastAPI의 MCP 통합 방식과 도구 노출 경계",
+          "url": "https://fastapi.tiangolo.com/tutorial/mcp/",
+          "status": "NEEDS_RESEARCH"
+        },
+        {
+          "rank": 2,
+          "slug_hint": "nvidia-warp-simulation",
+          "title": "NVIDIA Warp의 커널 실행과 시뮬레이션 설계",
+          "url": "https://github.com/NVIDIA/warp",
+          "status": "PASS"
+        },
+        {
+          "rank": 3,
+          "slug_hint": "basil-diffusion-language-model",
+          "title": "Basil 블록 확산 언어 모델의 학습과 추론 설계",
+          "url": "https://arxiv.org/html/2612.37545v1",
+          "status": "NEEDS_RESEARCH"
+        }
+      ]
+    }
+  ]
 }
